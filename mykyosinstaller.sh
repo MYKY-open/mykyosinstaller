@@ -1,4 +1,8 @@
 #!/bin/bash
+# Log stdout to a file (stderr stays on the tty so the whiptail TUI keeps drawing)
+LOGFILE=/tmp/mykyos-install.log
+exec > >(tee -a "$LOGFILE")
+echo "MYKYOS installer - console log: $LOGFILE"
 TCP_CONGESTION_CONTROL=bbr3
 TIMEZONE="Europe/Prague"
 LOCALE="en_US.UTF-8"
@@ -33,7 +37,7 @@ ui_menu() { # ui_menu TITLE PROMPT tag desc [tag desc...]
     local count=$(( $# / 2 ))
     local h=$(( count + 8 )); (( h > 26 )) && h=26
     local lh=$(( count )); (( lh > 14 )) && lh=14
-    MENU_RESULT=$(whiptail --title "$title" --menu "$prompt" "$h" 78 "$lh" "${@}" 3>&1 1>&2 2>&3)
+    MENU_RESULT=$(whiptail --title "$title" --scrolltext --menu "$prompt" "$h" 78 "$lh" "${@}" 3>&1 1>&2 2>&3)
 }
 ui_input() { # ui_input TITLE PROMPT [DEFAULT]
     INPUT_RESULT=$(whiptail --title "$1" --inputbox "$2" 9 70 "${3:-}" 3>&1 1>&2 2>&3)
@@ -59,6 +63,9 @@ ui_msg() {
 MOUNTS=()
 # RAID sets: "name|level|dev1 dev2 ..." - MOUNTS reference them as device md:<name>
 RAIDSETS=()
+# Monotonic counter so array names never collide after removals (md${#RAIDSETS[@]}
+# would happily reuse md0/md1 kept in a loaded plan).
+RAID_COUNT=0
 
 member_in_use() {
     local d="$1" set name level members m
@@ -114,7 +121,8 @@ add_raid_set() {
         return
     fi
 
-    local name="md${#RAIDSETS[@]}"
+    local name="md$RAID_COUNT"
+    RAID_COUNT=$((RAID_COUNT + 1))
     RAIDSETS+=("$name|$level|${members[*]}")
     ui_msg "RAID" "Created array /dev/md/$name (RAID$level, members: ${members[*]})\n\nNow use Add and pick device md:$name to put a filesystem on it."
 }
@@ -157,17 +165,87 @@ raid_menu() {
 
 # First regular (non-bind, non-swap) mountpoint of a device - its "primary".
 # Bind entries (fs=inherit) hang off the primary.
-primary_of_device() {
+# First regular (non-bind, non-swap) mountpoint of a device. Lives HERE and the
+# runtime code (mount_one, generate_fstab) picks it up after sourcing
+# archinstallfunctions.sh - one definition, not two drifting copies.
+primary_of() {
     local want="$1" spec d m f
     for spec in "${MOUNTS[@]}"; do
         IFS='|' read -r d m f _ _ <<<"$spec"
         if [[ "$d" == "$want" && "$f" != "inherit" && "$m" != "swap" ]]; then
             echo "$m"
-            return
+            return 0
         fi
     done
-    echo "(dangling - no primary!)"
+    return 1
 }
+
+# Keep RAID_COUNT strictly above every existing md name (after plan_load):
+# a new array takes md\$RAID_COUNT, so the counter must be max_existing + 1
+# or the first creation would collide with a loaded set's name.
+snap_raid_count() {
+    local set name n
+    for set in "${RAIDSETS[@]}"; do
+        name=$(cut -d'|' -f1 <<<"$set")
+        if [[ "$name" =~ ^md([0-9]+)$ ]] && (( ${BASH_REMATCH[1]} >= RAID_COUNT )); then
+            RAID_COUNT=$((BASH_REMATCH[1] + 1))
+        fi
+    done
+}
+
+plan_save() {
+    ui_input "Disk planner" "Save current plan to file:" "/root/mykyos-plan.txt" || return
+    local f="$INPUT_RESULT"
+    if (( ${#RAIDSETS[@]} )) || (( ${#MOUNTS[@]} )); then
+        {
+            (( ${#RAIDSETS[@]} )) && printf '%s\n' "${RAIDSETS[@]}"
+            (( ${#MOUNTS[@]} )) && printf '%s\n' "${MOUNTS[@]}"
+        } > "$f"
+        ui_msg "Disk planner" "Plan saved: ${#RAIDSETS[@]} RAID set(s), ${#MOUNTS[@]} assignment(s) ->\n$f"
+    else
+        ui_msg "Disk planner" "Nothing to save - the plan is empty."
+    fi
+}
+
+plan_load() {
+    ui_input "Disk planner" "Plan file to load:" "/root/mykyos-plan.txt" || return
+    local f="$INPUT_RESULT"
+    [[ -r "$f" ]] || { ui_msg "Disk planner" "Cannot read $f."; return; }
+
+    local -a raids=() mnts=()
+    local line dev nlvl
+    while IFS= read -r line; do
+        [[ -n "$line" ]] || continue
+        dev="${line%%|*}"
+        case "$dev" in
+            md[0-9]*)
+                nlvl=$(tr -cd '|' <<<"$line" | wc -c)
+                (( nlvl == 2 )) || { ui_msg "Disk planner" "Malformed RAID line: $line"; return; }
+                raids+=("$line") ;;
+            /dev/*)
+                nlvl=$(tr -cd '|' <<<"$line" | wc -c)
+                (( nlvl == 4 )) || { ui_msg "Disk planner" "Malformed mount line: $line"; return; }
+                mnts+=("$line") ;;
+            *)
+                ui_msg "Disk planner" "Unrecognized line: $line\n(expected /dev/... or mdN start)."
+                return ;;
+        esac
+    done < <(grep -v '^[[:space:]]*#' "$f")
+
+    if [[ ${#raids[@]} -eq 0 && ${#mnts[@]} -eq 0 ]]; then
+        ui_msg "Disk planner" "$f contains no plan lines."
+        return
+    fi
+    if ui_yesno_safe "Disk planner" "Replace current plan (${#RAIDSETS[@]} RAID sets, ${#MOUNTS[@]} assignments)\nwith ${#raids[@]} RAID set(s) and ${#mnts[@]} assignment(s) from $f?"; then
+        RAIDSETS=( "${raids[@]}" )
+        MOUNTS=( "${mnts[@]}" )
+        snap_raid_count
+        ui_msg "Disk planner" "Plan loaded."
+    fi
+}
+
+validate_hostname() { [[ "$1" =~ ^[a-zA-Z0-9][a-zA-Z0-9-]{0,61}$ ]]; }
+validate_username() { [[ "$1" =~ ^[a-z_][a-z0-9_-]{0,30}$ ]]; }
 
 planner_summary() {
     if [[ ${#RAIDSETS[@]} -gt 0 ]]; then
@@ -190,7 +268,7 @@ planner_summary() {
         local tags="$fs, $( [[ $fmt == yes ]] && echo FORMAT || echo keep )"
         [[ $enc == "yes" ]] && tags+=", LUKS"
         if [[ $fs == "inherit" ]]; then
-            out+="$dev bind-> $mnt  [folder ${mnt#/} on $(primary_of_device "$dev")]\n"
+            out+="$dev bind-> $mnt  [folder ${mnt#/} on $(primary_of "$dev" || echo "(dangling)")]\n"
         else
             out+="$dev -> $mnt  [$tags]\n"
         fi
@@ -326,7 +404,7 @@ add_assignment() {
     # Encryption? (per partition; swap and binds excluded, ESP impossible)
     local enc="no"
     if [[ "$is_bind" != "yes" && "$mnt" != "swap" && "$mnt" != "/boot" ]]; then
-        if ui_yesno_safe "Disk planner" "Encrypt $dev with LUKS?\n\nYou will type a passphrase for it during formatting;\nat boot it unlocks automatically via a keyfile on the encrypted root\n(if the root is NOT encrypted, you will type this passphrase at every boot)."; then
+        if ui_yesno_safe "Disk planner" "Encrypt $dev with LUKS?\n\nYou will type a passphrase for it during formatting;\nyou will type this passphrase again (for each encrypted\npartition) at every boot IF the root partition is not\nencrypted. On an encrypted root a keyfile unlocks it\nautomatically instead."; then
             enc="yes"
         fi
     fi
@@ -389,12 +467,9 @@ validate_plan() {
     # Bind entries need their primary to still exist
     for spec in "${MOUNTS[@]}"; do
         IFS='|' read -r dev mnt fs _ _ <<<"$spec"
-        if [[ $fs == "inherit" ]]; then
-            p=$(primary_of_device "$dev")
-            if [[ "$p" == "(dangling"* ]]; then
-                ui_msg "Disk planner" "Bind assignment $dev -> $mnt has no primary mountpoint left.\nRemove it, or re-add $dev with its first (primary) mountpoint."
-                return 1
-            fi
+        if [[ $fs == "inherit" ]] && ! p=$(primary_of "$dev"); then
+            ui_msg "Disk planner" "Bind assignment $dev -> $mnt has no primary mountpoint left.\nRemove it, or re-add $dev with its first (primary) mountpoint."
+            return 1
         fi
     done
     # RAID consistency
@@ -435,7 +510,7 @@ partition_editor() {
         for i in "${!MOUNTS[@]}"; do
             IFS='|' read -r dev mnt fs fmt enc <<<"${MOUNTS[$i]}"
             if [[ $fs == "inherit" ]]; then
-                items+=("$i" "$dev bind-> $mnt (folder ${mnt#/} on $(primary_of_device "$dev"))")
+                items+=("$i" "$dev bind-> $mnt (folder ${mnt#/} on $(primary_of "$dev" || echo "(dangling)"))")
             else
                 local itags="$fs, $( [[ $fmt == yes ]] && echo FORMAT || echo keep )"
                 [[ $enc == "yes" ]] && itags+=", LUKS"
@@ -445,6 +520,8 @@ partition_editor() {
         items+=("add" "Add mountpoint assignment")
         items+=("raid" "Manage RAID arrays")
         items+=("lsblk" "Show disks and partitions")
+        items+=("save" "Save plan to a file")
+        items+=("load" "Load plan from file")
         items+=("done" "Done - continue with these")
 
         if ! ui_menu "Disk planner" "Current plan:\n$(planner_summary)" "${items[@]}"; then
@@ -461,6 +538,12 @@ partition_editor() {
                 ;;
             lsblk)
                 ui_msg "Disks" "$(lsblk -o NAME,SIZE,TYPE,FSTYPE,MOUNTPOINT,MODEL)"
+                ;;
+            save)
+                plan_save
+                ;;
+            load)
+                plan_load
                 ;;
             done)
                 if validate_plan; then
@@ -567,12 +650,43 @@ ui_input "Packages" "Additional packages (space separated, empty is fine):" \
     || die "Installation cancelled."
 adpackages="$INPUT_RESULT"
 
+# Timezone / locale / keymap (validated against what the live environment has)
+while true; do
+    ui_input "Timezone" "Timezone:" "$TIMEZONE" || die "Installation cancelled."
+    TIMEZONE="${INPUT_RESULT:-$TIMEZONE}"
+    [[ -f "/usr/share/zoneinfo/$TIMEZONE" ]] && break
+    ui_msg "Timezone" "Unknown timezone '$TIMEZONE'.\nUse a Region/City form, e.g. Europe/Prague, America/New_York."
+done
+while true; do
+    ui_input "Locale" "System locale:" "$LOCALE" || die "Installation cancelled."
+    LOCALE="${INPUT_RESULT:-$LOCALE}"
+    local_loc="${LOCALE//./\\.}"
+    grep -Eq "^[#[:space:]]*${local_loc}" /etc/locale.gen && break
+    ui_msg "Locale" "Locale '$LOCALE' is not offered by /etc/locale.gen.\nUse e.g. en_US.UTF-8 or cs_CZ.UTF-8."
+done
+while true; do
+    ui_input "Keymap" "Console keymap:" "$KEYMAP" || die "Installation cancelled."
+    KEYMAP="${INPUT_RESULT:-$KEYMAP}"
+    localectl list-keymaps 2>/dev/null | grep -qx "$KEYMAP" && break
+    ui_msg "Keymap" "Keymap '$KEYMAP' not found among available keymaps."
+done
+
 ui_input "Hostname" "Desired hostname:" "mykyos" || die "Installation cancelled."
 HOSTNAME="${INPUT_RESULT:-mykyos}"
+while ! validate_hostname "$HOSTNAME"; do
+    ui_msg "Hostname" "Invalid hostname '$HOSTNAME'.\nAlphanumeric and dashes only, must start with a letter or digit (max 63)."
+    ui_input "Hostname" "Desired hostname:" "mykyos" || die "Installation cancelled."
+    HOSTNAME="${INPUT_RESULT:-mykyos}"
+done
 CRYPTROOT_NAME="$HOSTNAME"
 
 ui_input "User" "Username for the main user:" || die "Installation cancelled."
 username="$INPUT_RESULT"
+while ! validate_username "$username"; do
+    ui_msg "User" "Invalid username '$username'.\nMust start with a-z or _, then a-z 0-9 _ or - (max 31 total)."
+    ui_input "User" "Username for the main user:" || die "Installation cancelled."
+    username="$INPUT_RESULT"
+done
 ask_password "User password" user_password
 ask_password "Root password" root_password
 
@@ -590,8 +704,8 @@ detect_uarch() {
 }
 uarch_rank() { case "$1" in v4) echo 4;; v3) echo 3;; v2) echo 2;; *) echo 1;; esac; }
 
-# Pacman configuration (CachyOS-optimized repos only;
-# vanilla/local options masked for now - uncomment to bring back)
+# Pacman configuration (CachyOS-optimized repos only) - matched to the
+# x86-64 microarch level detected at detect_uarch above.
 HOST_UARCH=$(detect_uarch)
 HOST_RANK=$(uarch_rank "$HOST_UARCH")
 tag_for() { # tag_for v3 -> "THIS PC - best" / "OK for this PC" / "TOO NEW for this PC"
@@ -608,15 +722,9 @@ ui_menu "Pacman" "This machine supports up to x86-64-$HOST_UARCH. Pick repo:" \
     || die "Installation cancelled."
 pacman_config_choice="$MENU_RESULT"
 case $pacman_config_choice in
-  V2|5) pacman_config="-C ./pacmanconf/cachyV2.conf" ;;
-  V3|6) pacman_config="-C ./pacmanconf/cachyV3.conf" ;;
-  V4|7) pacman_config="-C ./pacmanconf/cachyV4.conf" ;;
-  # masked for now: vanilla / local live-env options
-  #1) pacman_config="-P" ;;
-  #2) pacman_config="-c" ;;
-  #3) pacman_config="-P -c" ;;
-  #4) pacman_config="-C ./pacmanconf/vanilla.conf" ;;
-  *) pacman_config="" ;;
+  V2) pacman_config="-C ./pacmanconf/cachyV2.conf" ;;
+  V3) pacman_config="-C ./pacmanconf/cachyV3.conf" ;;
+  V4) pacman_config="-C ./pacmanconf/cachyV4.conf" ;;
 esac
 if [[ "$pacman_config_choice" == V* ]] && (( HOST_RANK < $(uarch_rank "v${pacman_config_choice#V}") )); then
     ui_yesno "Pacman" "WARNING: x86-64-v${pacman_config_choice#V} repo needs newer CPU than this PC ($HOST_UARCH).\nPackages may crash with illegal instruction.\n\nUse it anyway?" || die "Installation cancelled."
@@ -712,34 +820,34 @@ ui_yesno "Confirm" "$CONFIRM_TEXT" || { echo "Installation cancelled."; exit 0; 
 source ./archinstallfunctions.sh
 
 if [[ "$INSTALL_MODE" != "archive" ]]; then
-    format_all
-    mount_all
+    format_all || die "Formatting/encryption failed - stopping before mounting anything."
+    mount_all || die "Mounting failed - stopping before pacstrap."
 else
     mkdir -p "$INSTALL_POINT"
 fi
 
-install_base_system
-chroot_into_system
-install_configs
+install_base_system || die "pacstrap failed - refusing to set up a system that was never installed."
+chroot_into_system || die "Chroot configuration failed - check the console log above."
+install_configs || die "Config copying failed."
 if [[ "$enable_zram" == "yes" ]]; then
     configure_zram
 fi
 
 if [[ "$INSTALL_MODE" != "archive" ]]; then
     if [ "$bootloader" = "grub" ]; then
-        install_grub
+        install_grub || die "GRUB (64-bit EFI) failed - no bootloader was installed."
     elif [ "$bootloader" = "grub32bitefi" ]; then
-        install_grubcursed
+        install_grubcursed || die "GRUB (32-bit EFI) failed - no bootloader was installed."
     elif [ "$bootloader" = "grub-bios" ]; then
-        install_grub_bios
+        install_grub_bios || die "GRUB (BIOS) failed - no bootloader was installed."
     else
-        sysdboot
+        sysdboot || die "systemd-boot failed - no bootloader was installed."
     fi
 
     sync
     echo drive write is synced, it may be safe to remove now but its still recommended to unmount, but not required. use this time to check fstab for errors.
 else
-    create_rootfs_archive
+    create_rootfs_archive || die "Archive creation failed."
     echo "Archive generation complete at $archive_output_path."
     # Clean up the temporary directory
     rm -rf "$INSTALL_POINT"

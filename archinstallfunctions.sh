@@ -118,15 +118,17 @@ create_raid_arrays() {
     udevadm settle
 }
 
-# First regular (non-bind, non-swap) mountpoint of a device
-primary_of() {
-    local want="$1" spec d m f
+# First regular (non-bind, non-swap) mountpoint of a device.
+# (primary_of lives in mykyosinstaller.sh - shared with the planner UI.)
+
+# Single-shot LUKS passphrase plumbing: captured once per partition via the TUI,
+# then piped to cryptsetup so luksFormat/open/luksAddKey never prompt mid-run.
+# Encrypted root? (drives the keyfile policy for secondary LUKS containers)
+root_is_encrypted() {
+    local spec mnt enc
     for spec in "${MOUNTS[@]}"; do
-        IFS='|' read -r d m f _ _ <<<"$spec"
-        if [[ "$d" == "$want" && "$f" != "inherit" && "$m" != "swap" ]]; then
-            echo "$m"
-            return 0
-        fi
+        IFS='|' read -r _ mnt _ _ enc <<<"$spec"
+        [[ "$mnt" == "/" && "$enc" == "yes" ]] && return 0
     done
     return 1
 }
@@ -156,33 +158,39 @@ format_all() {
         fi
         dev=$(real_dev "$dev")
         prepare_partition "$dev"
-        if [[ "$mnt" == "/" ]]; then
-            root_partition="$dev"
-            if [[ "$enc" == "yes" ]]; then
+        if [[ "$enc" == "yes" ]]; then
+            local pass cname keyfile
+            ask_password "LUKS passphrase for $dev ($mnt)" luks_pass
+            pass="$PASSWORD_RESULT"
+            if [[ "$mnt" == "/" ]]; then
+                root_partition="$dev"
                 print_step "Encrypting root partition $dev with LUKS..."
-                cryptsetup luksFormat "$dev"
-                cryptsetup open "$dev" "$CRYPTROOT_NAME"
+                cryptsetup luksFormat "$dev" --key-file=- <<<"$pass" || die "LUKS format failed on $dev"
+                cryptsetup open "$dev" "$CRYPTROOT_NAME" --key-file=- <<<"$pass" || die "LUKS open failed on $dev"
                 root_device="/dev/mapper/$CRYPTROOT_NAME"
                 dev="$root_device"
             else
-                root_device="$dev"
+                # Secondary LUKS container. Unlocked at boot via crypttab:
+                # with an encrypted root, a keyfile auto-unlocks; without one,
+                # the passphrase typed here is asked for at every boot.
+                cname=$(crypt_name "$mnt")
+                print_step "Encrypting $dev ($mnt) with LUKS as /dev/mapper/$cname..."
+                cryptsetup luksFormat "$dev" --key-file=- <<<"$pass" || die "LUKS format failed on $dev"
+                cryptsetup open "$dev" "$cname" --key-file=- <<<"$pass" || die "LUKS open failed on $dev"
+                if root_is_encrypted; then
+                    # Keyfile goes to a temp stash - INSTALL_POINT is not the
+                    # mounted root yet; generate_fstab moves it into the target.
+                    [[ -n "${KEYFILE_DIR:-}" ]] || KEYFILE_DIR=$(mktemp -d)
+                    keyfile="$KEYFILE_DIR/$cname.key"
+                    dd if=/dev/urandom of="$keyfile" bs=512 count=8
+                    chmod 600 "$keyfile"
+                    cryptsetup luksAddKey "$dev" "$keyfile" --key-file=- <<<"$pass" || die "luksAddKey failed on $dev"
+                fi
+                dev="/dev/mapper/$cname"
             fi
-        elif [[ "$enc" == "yes" ]]; then
-            # Secondary LUKS container: unlocked at boot via crypttab + keyfile.
-            # Keyfile goes to a temp stash - INSTALL_POINT is not the mounted
-            # root partition yet, generate_fstab moves it into the target later.
-            local cname keyfile
-            cname=$(crypt_name "$mnt")
-            [[ -n "${KEYFILE_DIR:-}" ]] || KEYFILE_DIR=$(mktemp -d)
-            keyfile="$KEYFILE_DIR/$cname.key"
-            print_step "Encrypting $dev ($mnt) with LUKS as /dev/mapper/$cname..."
-            cryptsetup luksFormat "$dev"
-            cryptsetup open "$dev" "$cname"
-            dd if=/dev/urandom of="$keyfile" bs=512 count=8
-            chmod 600 "$keyfile"
-            # luksAddKey prompts for the passphrase just given at luksFormat
-            cryptsetup luksAddKey "$dev" "$keyfile"
-            dev="/dev/mapper/$cname"
+        elif [[ "$mnt" == "/" ]]; then
+            root_partition="$dev"
+            root_device="$dev"
         fi
         case "$fs" in
             ext4)
@@ -275,7 +283,7 @@ mount_one() {
 # partitions and swaps, path-based "none bind" lines for bind mounts.
 generate_fstab() {
     print_step "Generating fstab..."
-    local spec dev mnt fs fmt enc uuid opts pass primary src cname
+    local spec dev mnt fs fmt enc uuid luks_uuid opts pass primary src cname
     local -a crypttab=()
     mkdir -p "$INSTALL_POINT/etc"
     # Keyfiles were stashed in a temp dir during format_all (root partition was
@@ -320,7 +328,14 @@ generate_fstab() {
         elif [[ "$enc" == "yes" ]]; then
             cname=$(crypt_name "$mnt")
             src="/dev/mapper/$cname"
-            crypttab+=("$cname  UUID=$(blkid -s UUID -o value "$(real_dev "$dev")")  /etc/cryptsetup-keys.d/$cname.key  luks,discard")
+            luks_uuid=$(blkid -s UUID -o value "$(real_dev "$dev")")
+            if root_is_encrypted; then
+                crypttab+=("$cname  UUID=$luks_uuid  /etc/cryptsetup-keys.d/$cname.key  luks,discard")
+            else
+                # No keyfile (root is plaintext): crypttab passes - so systemd
+                # asks for the passphrase typed at install time, every boot.
+                crypttab+=("$cname  UUID=$luks_uuid  -  luks,discard")
+            fi
         else
             uuid=$(blkid -s UUID -o value "$(real_dev "$dev")")
             if [[ -z "$uuid" ]]; then
@@ -358,14 +373,17 @@ generate_fstab() {
 }
 
 mount_all() {
-    local spec dev mnt fs fmt
+    local spec dev mnt fs fmt enc
     mkdir -p "$INSTALL_POINT"
 
-    # Root first, everything else after it in mountpoint-depth order
+    # Root first, everything else after it in mountpoint-depth order.
+    # root_device is the opened mapper for LUKS; for a kept (not formatted)
+    # root there is no mapper - fall back to the raw device from the plan.
     for spec in "${MOUNTS[@]}"; do
         IFS='|' read -r dev mnt fs fmt enc <<<"$spec"
         [[ "$mnt" == "/" ]] || continue
-        mount_one "$root_device" "/" "$fs" || return 1
+        local rdev="${root_device:-$dev}"
+        mount_one "$rdev" "/" "$fs" || return 1
     done
 
     local -a _parts _binds
@@ -380,7 +398,13 @@ mount_all() {
     local _spec
     for _spec in "${_parts[@]}"; do
         IFS='|' read -r dev mnt fs fmt enc <<<"$_spec"
-        mount_one "$dev" "$mnt" "$fs" || return 1
+        # Secondary LUKS partitions must mount through their mapper; the raw
+        # device holds no filesystem during install.
+        if [[ "$enc" == "yes" ]]; then
+            mount_one "/dev/mapper/$(crypt_name "$mnt")" "$mnt" "$fs" || return 1
+        else
+            mount_one "$dev" "$mnt" "$fs" || return 1
+        fi
     done
     for _spec in "${_binds[@]}"; do
         IFS='|' read -r dev mnt fs fmt enc <<<"$_spec"
@@ -407,7 +431,7 @@ install_base_system() {
     fi
 
     # Base packages including the chosen kernel and base-devel
-    base_packages="base base-devel dhcpcd $kernel_package power-profiles-daemon pacman nano git sudo linux-firmware wireless-regdb efibootmgr networkmanager bluez bluez-utils htop fastfetch wireplumber git mkinitcpio zsh zsh-theme-powerlevel10k cachyos-rate-mirrors $mesa_pkg"
+    base_packages="base base-devel dhcpcd $kernel_package power-profiles-daemon pacman nano sudo linux-firmware wireless-regdb efibootmgr networkmanager bluez bluez-utils htop fastfetch wireplumber git mkinitcpio zsh zsh-theme-powerlevel10k cachyos-rate-mirrors $mesa_pkg"
 
     # Filesystem tools needed by ANY assigned partition (root or otherwise)
     local spec fs enc
@@ -463,6 +487,12 @@ install_base_system() {
             ;;
     esac
 
+    # zram-generator is the piece that actually CREATES /dev/zram0 - without it
+    # the conf file written by configure_zram is decoration.
+    if [[ "$enable_zram" == "yes" ]]; then
+        base_packages="$base_packages zram-generator"
+    fi
+
     # Use pacstrap to install the base system and additional packages
     print_step "Installing base system and additional packages with pacstrap..."
     pacstrap -P $pacman_config $INSTALL_POINT $base_packages
@@ -479,6 +509,9 @@ chroot_into_system() {
     # Chroot into the new system and execute commands
     print_step "Chrooting into the new system at $INSTALL_POINT..."
     arch-chroot $INSTALL_POINT /bin/bash <<EOF
+# print_step does not exist inside the chroot shell - define it here
+print_step() { echo -e "\n\033[1;32m=> $1\033[0m"; }
+
 # Basic setup
 print_step "Setting up timezone and clock..."
 ln -sf /usr/share/zoneinfo/$TIMEZONE /etc/localtime
@@ -539,28 +572,32 @@ if [[ "$root_partition" == /dev/md/* ]]; then
 fi
 mkinitcpio -P
 
-# Set root password
-echo "Setting root password..."
-echo "root:$root_password" | chpasswd
+# Passwords are set AFTER this chroot session (outside, via arch-chroot chpasswd
+# on stdin) so they never pass through this heredoc as expanded shell text.
 
-# Create user account and set password
+# Create user account
+# in mini/pico installs zsh is not part of the package set - fall back to bash
 echo "Creating user $username..."
-useradd -m -G wheel -s /bin/zsh $username
-echo "Setting password for $username..."
-echo "$username:$user_password" | chpasswd
+if [ -x /usr/bin/zsh ]; then
+    USERSHELL=/bin/zsh
+else
+    USERSHELL=/bin/bash
+fi
+useradd -m -G wheel -s $USERSHELL $username
 
 # Configure sudo for the wheel group
 echo "Configuring sudo for the wheel group..."
 echo "%wheel ALL=(ALL) ALL" >> /etc/sudoers
 
-# Enable services
+# Enable services - gated on what this install mode actually ships, so
+# none/mini/pico do not enable packages that were never installed.
 print_step "Enabling services..."
-systemctl enable NetworkManager
+command -v nmcli >/dev/null 2>&1 && systemctl enable NetworkManager
 systemctl enable systemd-resolved
 systemctl enable fstrim.timer
-systemctl enable cachyos-rate-mirrors.timer
-systemctl enable power-profiles-daemon.service
-systemctl enable sddm
+command -v cachyos-rate-mirrors >/dev/null 2>&1 && systemctl enable cachyos-rate-mirrors.timer
+command -v power-profiles-daemon >/dev/null 2>&1 && systemctl enable power-profiles-daemon.service
+command -v sddm >/dev/null 2>&1 && systemctl enable sddm
 # Duplicate mirror ranker: reflector.timer + cachyos-rate-mirrors.timer do same job, keep CachyOS native only
 systemctl disable reflector.timer 2>/dev/null || true
 # NetworkManager-wait-online stalls boot ~8s, only needed for NFS-at-boot, off by default
@@ -619,10 +656,12 @@ rm -f /etc/modprobe.d/tcp_bic.conf
 echo "blacklist tcp_bbr" > /etc/modprobe.d/blacklist-tcp-bbr.conf
 echo "tcp_bbr3" > /etc/modules-load.d/bbr3.conf
 
-# Set up zsh for the user
+# Set up zsh for the user (p10k source line only when the theme was installed)
 print_step "Setting up user environment..."
 mkdir -p /home/$username/.config
-echo "source /usr/share/zsh-theme-powerlevel10k/powerlevel10k.zsh-theme" >> /home/$username/.zshrc
+if [ -f /usr/share/zsh-theme-powerlevel10k/powerlevel10k.zsh-theme ]; then
+    echo "source /usr/share/zsh-theme-powerlevel10k/powerlevel10k.zsh-theme" >> /home/$username/.zshrc
+fi
 cat << ZSHRC >> /home/$username/.zshrc
 # Basic zsh configuration
 setopt autocd
@@ -681,10 +720,6 @@ EOL
 echo "Fixing ownership of user home directory..."
 chown -R $username:$username /home/$username
 
-# Enable periodic TRIM for SSDs
-print_step "Setting up SSD TRIM..."
-systemctl enable fstrim.timer
-
 localectl set-keymap $KEYMAP
 journalctl --vacuum-size=100M
 touch /etc/pacman.d/cachyos-mirrorlist
@@ -695,6 +730,10 @@ chmod 644 /etc/pacman.conf
 systemctl mask systemd-coredump.service
 systemctl mask systemd-coredump.socket
 EOF
+    # Set passwords via stdin piping (data, not heredoc shell text) so a
+    # password containing quotes/backticks/$ cannot inject into a root shell.
+    printf '%s:%s\n' root "$root_password" | arch-chroot "$INSTALL_POINT" chpasswd
+    printf '%s:%s\n' "$username" "$user_password" | arch-chroot "$INSTALL_POINT" chpasswd
     # Set up resolv.conf symlink on target filesystem outside the chroot (avoids arch-chroot bind-mount collision)
     ln -sf /run/systemd/resolve/stub-resolv.conf "$INSTALL_POINT/etc/resolv.conf"
 }
@@ -712,49 +751,17 @@ EOL
 }
 
 sysdboot() {
-    # Pre-resolve identifiers based on encryption (matching GRUB pattern)
-    local luks_uuid=""
-    local root_partuuid=""
-    local root_uuid=""
-    local ROOT_PARAM=""
-    if [ "$encryption" = "yes" ]; then
-        luks_uuid=$(blkid -s UUID -o value "$root_partition")
-        if [ -z "$luks_uuid" ]; then
-            echo "Error: could not determine UUID of LUKS container $root_partition"
-            return 1
-        fi
-    else
-        if [[ "$root_partition" == /dev/md/* ]]; then
-            # md arrays have no PARTUUID - use the filesystem UUID
-            root_uuid=$(blkid -s UUID -o value "$root_device")
-            if [ -z "$root_uuid" ]; then
-                echo "Error: could not determine UUID of $root_device"
-                return 1
-            fi
-            ROOT_PARAM="root=UUID=$root_uuid"
-        else
-            root_partuuid=$(blkid -s PARTUUID -o value "$root_device")
-            if [ -z "$root_partuuid" ]; then
-                echo "Error: could not determine PARTUUID of $root_device"
-                return 1
-            fi
-            ROOT_PARAM="root=PARTUUID=$root_partuuid"
-        fi
-    fi
+    resolve_root_ids || return 1
     arch-chroot "$INSTALL_POINT" /bin/bash <<EOF
-# Bootloader
-print_step "Installing bootloader..."
-bootctl install
-
+# Bootloader (bootctl install runs LAST - it is this session's status)
 # Create boot entry
 mkdir -p /boot/loader/entries
 if [ "$encryption" = "yes" ]; then
-    LUKS_UUID="$luks_uuid"
     cat << EOL > /boot/loader/entries/arch.conf
 title   MYKYcorp ($kernel_package)
 linux   /vmlinuz-$kernel_package
 initrd  /initramfs-$kernel_package.img
-options rd.luks.uuid=\$LUKS_UUID rd.luks.name=\$LUKS_UUID=$CRYPTROOT_NAME root=/dev/mapper/$CRYPTROOT_NAME rw $KERNEL_PARAMS
+options rd.luks.uuid=$LUKS_UUID rd.luks.name=$LUKS_UUID=$CRYPTROOT_NAME root=/dev/mapper/$CRYPTROOT_NAME rw $KERNEL_PARAMS
 EOL
 else
     cat << EOL > /boot/loader/entries/arch.conf
@@ -771,46 +778,74 @@ console-mode max
 editor yes
 default @saved
 EOL
+
+print_step "Installing bootloader..."
+bootctl install
 EOF
 }
 
-install_grub() {
-    # Pre‑resolve identifiers based on encryption
-    local luks_uuid=""
-    local root_partuuid=""
-    local root_uuid=""
-    local ROOT_PARAM=""
+# ============================================================================
+# GRUB - one shared implementation, three entry points.
+# resolve_root_ids sets LUKS_UUID (LUKS only), ROOT_PARAM (else) - it runs on
+# the host where the devices are still visible. grub_run then does the chroot
+# work: package install, grub.cfg surgery, grub-install, grub-mkconfig (last -
+# the session's exit status is meaningful and checked by the caller).
+# ============================================================================
+resolve_root_ids() {
+    LUKS_UUID=""
+    ROOT_PARAM=""
     if [ "$encryption" = "yes" ]; then
-        luks_uuid=$(blkid -s UUID -o value "$root_partition")
-        if [ -z "$luks_uuid" ]; then
-            echo "Error: could not determine UUID of LUKS container $root_partition"
-            return 1
-        fi
+        LUKS_UUID=$(blkid -s UUID -o value "$root_partition")
+        [ -n "$LUKS_UUID" ] || { echo "Error: could not determine UUID of LUKS container $root_partition"; return 1; }
+    elif [[ "$root_partition" == /dev/md/* ]]; then
+        # md arrays have no PARTUUID - use the filesystem UUID
+        local root_uuid
+        root_uuid=$(blkid -s UUID -o value "${root_device:-$root_partition}")
+        [ -n "$root_uuid" ] || { echo "Error: could not determine UUID of $root_device"; return 1; }
+        ROOT_PARAM="root=UUID=$root_uuid"
     else
+        # kept (not reformatted) roots have no mapper: fall back to raw partition
+        local root_partuuid
+        root_partuuid=$(blkid -s PARTUUID -o value "${root_device:-$root_partition}")
+        [ -n "$root_partuuid" ] || { echo "Error: could not determine PARTUUID of $root_device"; return 1; }
+        ROOT_PARAM="root=PARTUUID=$root_partuuid"
+    fi
+    return 0
+}
+
+grub_run() { # grub_run KIND TARGET - efi: x86_64-efi/i386-efi, bios: i386-pc
+    local kind="$1" target="$2" disk="" d
+    resolve_root_ids || return 1
+
+    if [[ "$kind" == "bios" ]]; then
         if [[ "$root_partition" == /dev/md/* ]]; then
-            # md arrays have no PARTUUID - use the filesystem UUID
-            root_uuid=$(blkid -s UUID -o value "$root_device")
-            if [ -z "$root_uuid" ]; then
-                echo "Error: could not determine UUID of $root_device"
+            # BIOS boot on md: install to every member disk of the array
+            local mdname="${root_partition#/dev/md/}" set
+            for set in "${RAIDSETS[@]}"; do
+                if [[ "$(cut -d'|' -f1 <<<"$set")" == "$mdname" ]]; then
+                    disk=$(cut -d'|' -f3 <<<"$set")
+                fi
+            done
+            if [ -z "$disk" ]; then
+                echo "Error: could not find members of $root_partition in RAIDSETS"
                 return 1
             fi
-            ROOT_PARAM="root=UUID=$root_uuid"
         else
-            root_partuuid=$(blkid -s PARTUUID -o value "$root_device")
-            if [ -z "$root_partuuid" ]; then
-                echo "Error: could not determine PARTUUID of $root_device"
-                return 1
-            fi
-            ROOT_PARAM="root=PARTUUID=$root_partuuid"
+            # Resolve the parent disk properly (works for /dev/sda2 and /dev/nvme0n1p1)
+            disk=$(lsblk -nro PKNAME "$root_partition" | head -n1)
+            disk="/dev/$disk"
         fi
     fi
+
     arch-chroot "$INSTALL_POINT" /bin/bash <<EOF
-    pacman -S --noconfirm grub efibootmgr os-prober
+    if [ "$kind" = "efi" ]; then
+        pacman -S --noconfirm grub efibootmgr os-prober
+    else
+        pacman -S --noconfirm grub os-prober
+    fi
     if [ "$encryption" = "yes" ]; then
-        # Pass the UUID variable into the environment for encrypted systems
-        LUKS_UUID="$luks_uuid"
-        # Use systemd-based encryption parameter syntax for sd-encrypt hook
-        sed -i "s|^GRUB_CMDLINE_LINUX=.*|GRUB_CMDLINE_LINUX=\"root=/dev/mapper/${CRYPTROOT_NAME} rd.luks.name=\$LUKS_UUID=${CRYPTROOT_NAME} ${KERNEL_PARAMS}\"|" /etc/default/grub
+        # systemd-based encryption parameter syntax for the sd-encrypt hook
+        sed -i "s|^GRUB_CMDLINE_LINUX=.*|GRUB_CMDLINE_LINUX=\"root=/dev/mapper/${CRYPTROOT_NAME} rd.luks.name=${LUKS_UUID}=${CRYPTROOT_NAME} ${KERNEL_PARAMS}\"|" /etc/default/grub
         sed -i 's|^#GRUB_ENABLE_CRYPTODISK=y|GRUB_ENABLE_CRYPTODISK=y|' /etc/default/grub
         # Add cryptodisk modules to preload
         sed -i 's|^GRUB_PRELOAD_MODULES=.*|GRUB_PRELOAD_MODULES="part_gpt part_msdos luks cryptodisk"|' /etc/default/grub
@@ -821,155 +856,28 @@ install_grub() {
     sed -i 's|^#GRUB_TIMEOUT=[0-9]\+|GRUB_TIMEOUT=3|' /etc/default/grub
     sed -i 's|^#GRUB_DISABLE_OS_PROBER=false|GRUB_DISABLE_OS_PROBER=false|' /etc/default/grub
     sed -i 's|^GRUB_TIMEOUT_STYLE=hidden|#GRUB_TIMEOUT_STYLE=hidden|' /etc/default/grub
-    grub-install \
-      --target=x86_64-efi \
-      --efi-directory=/boot \
-      --bootloader-id=MYKYcorp_GRUB \
-      --recheck $grubstate
-    grub-mkconfig -o /boot/grub/grub.cfg
-    chmod -R g-rwx,o-rwx /boot/efi
-EOF
-}
-
-install_grubcursed() {
-    # For devices with 32-bit UEFI but 64-bit CPU
-    local luks_uuid=""
-    local root_partuuid=""
-    local root_uuid=""
-    local ROOT_PARAM=""
-    if [ "$encryption" = "yes" ]; then
-        luks_uuid=$(blkid -s UUID -o value "$root_partition")
-        if [ -z "$luks_uuid" ]; then
-            echo "Error: could not determine UUID of LUKS container $root_partition"
-            return 1
-        fi
-    else
-        if [[ "$root_partition" == /dev/md/* ]]; then
-            # md arrays have no PARTUUID - use the filesystem UUID
-            root_uuid=$(blkid -s UUID -o value "$root_device")
-            if [ -z "$root_uuid" ]; then
-                echo "Error: could not determine UUID of $root_device"
-                return 1
-            fi
-            ROOT_PARAM="root=UUID=$root_uuid"
-        else
-            root_partuuid=$(blkid -s PARTUUID -o value "$root_device")
-            if [ -z "$root_partuuid" ]; then
-                echo "Error: could not determine PARTUUID of $root_device"
-                return 1
-            fi
-            ROOT_PARAM="root=PARTUUID=$root_partuuid"
-        fi
-    fi
-    arch-chroot "$INSTALL_POINT" /bin/bash <<EOF
-    pacman -S --noconfirm grub efibootmgr os-prober
-    if [ "$encryption" = "yes" ]; then
-        # Pass the UUID variable into the environment for encrypted systems
-        LUKS_UUID="$luks_uuid"
-        # Use systemd-based encryption parameter syntax for sd-encrypt hook
-        sed -i "s|^GRUB_CMDLINE_LINUX=.*|GRUB_CMDLINE_LINUX=\"root=/dev/mapper/${CRYPTROOT_NAME} rd.luks.name=\$LUKS_UUID=${CRYPTROOT_NAME} ${KERNEL_PARAMS}\"|" /etc/default/grub
-        sed -i 's|^#GRUB_ENABLE_CRYPTODISK=y|GRUB_ENABLE_CRYPTODISK=y|' /etc/default/grub
-        # Add cryptodisk modules to preload
-        sed -i 's|^GRUB_PRELOAD_MODULES=.*|GRUB_PRELOAD_MODULES="part_gpt part_msdos luks cryptodisk"|' /etc/default/grub
-    else
-        # For unencrypted systems: PARTUUID, or UUID for md arrays (no PARTUUID)
-        sed -i "s|^GRUB_CMDLINE_LINUX=.*|GRUB_CMDLINE_LINUX=\"${ROOT_PARAM} ${KERNEL_PARAMS}\"|" /etc/default/grub
-    fi
-    sed -i 's|^#GRUB_TIMEOUT=[0-9]\+|GRUB_TIMEOUT=3|' /etc/default/grub
-    sed -i 's|^#GRUB_DISABLE_OS_PROBER=false|GRUB_DISABLE_OS_PROBER=false|' /etc/default/grub
-    sed -i 's|^GRUB_TIMEOUT_STYLE=hidden|#GRUB_TIMEOUT_STYLE=hidden|' /etc/default/grub
-    grub-install \
-      --target=i386-efi \
-      --efi-directory=/boot \
-      --bootloader-id=MYKYcorp_GRUB \
-      --recheck $grubstate
-    grub-mkconfig -o /boot/grub/grub.cfg
-    chmod -R g-rwx,o-rwx /boot/efi
-EOF
-}
-
-install_grub_bios() {
-    # Pre-resolve identifiers and disk device
-    local luks_uuid=""
-    local root_partuuid=""
-    local root_uuid=""
-    local ROOT_PARAM=""
-    local disk=""
-    if [ "$encryption" = "yes" ]; then
-        luks_uuid=$(blkid -s UUID -o value "$root_partition")
-        if [ -z "$luks_uuid" ]; then
-            echo "Error: could not determine UUID of LUKS container $root_partition"
-            return 1
-        fi
-    else
-        if [[ "$root_partition" == /dev/md/* ]]; then
-            # md arrays have no PARTUUID - use the filesystem UUID
-            root_uuid=$(blkid -s UUID -o value "$root_device")
-            if [ -z "$root_uuid" ]; then
-                echo "Error: could not determine UUID of $root_device"
-                return 1
-            fi
-            ROOT_PARAM="root=UUID=$root_uuid"
-        else
-            root_partuuid=$(blkid -s PARTUUID -o value "$root_device")
-            if [ -z "$root_partuuid" ]; then
-                echo "Error: could not determine PARTUUID of $root_device"
-                return 1
-            fi
-            ROOT_PARAM="root=PARTUUID=$root_partuuid"
-        fi
-    fi
-    if [[ "$root_partition" == /dev/md/* ]]; then
-        # BIOS boot on md: install to every member disk of the array
-        local mdname="${root_partition#/dev/md/}" set
-        disk=""
-        for set in "${RAIDSETS[@]}"; do
-            if [[ "$(cut -d'|' -f1 <<<"$set")" == "$mdname" ]]; then
-                disk=$(cut -d'|' -f3 <<<"$set")
-            fi
-        done
-        if [ -z "$disk" ]; then
-            echo "Error: could not find members of $root_partition in RAIDSETS"
-            return 1
-        fi
-    else
-        # Resolve the parent disk properly (works for /dev/sda2 and /dev/nvme0n1p1)
-        disk=$(lsblk -nro PKNAME "$root_partition" | head -n1)
-        disk="/dev/$disk"
-    fi
-    arch-chroot "$INSTALL_POINT" /bin/bash <<EOF
-    # Install GRUB and required packages
-    print_step "Installing GRUB bootloader for BIOS system..."
-    pacman -S --noconfirm grub os-prober
-    # Configure GRUB
-    if [ "$encryption" = "yes" ]; then
-        # Pass the UUID variable into the environment for encrypted systems
-        LUKS_UUID="$luks_uuid"
-        # Use systemd-based encryption parameter syntax for sd-encrypt hook
-        sed -i "s|^GRUB_CMDLINE_LINUX=.*|GRUB_CMDLINE_LINUX=\"root=/dev/mapper/${CRYPTROOT_NAME} rd.luks.name=\$LUKS_UUID=${CRYPTROOT_NAME} ${KERNEL_PARAMS}\"|" /etc/default/grub
-        sed -i 's|^#GRUB_ENABLE_CRYPTODISK=y|GRUB_ENABLE_CRYPTODISK=y|' /etc/default/grub
-        # Add cryptodisk modules to preload
-        sed -i 's|^GRUB_PRELOAD_MODULES=.*|GRUB_PRELOAD_MODULES="part_gpt part_msdos luks cryptodisk"|' /etc/default/grub
-    else
-        # For unencrypted systems: PARTUUID, or UUID for md arrays (no PARTUUID)
-        sed -i "s|^GRUB_CMDLINE_LINUX=.*|GRUB_CMDLINE_LINUX=\"${ROOT_PARAM} ${KERNEL_PARAMS}\"|" /etc/default/grub
-    fi
-    # Theme and timing tweaks
-    sed -i 's|^#GRUB_TIMEOUT=[0-9]\+|GRUB_TIMEOUT=3|' /etc/default/grub
-    sed -i 's|^#GRUB_DISABLE_OS_PROBER=false|GRUB_DISABLE_OS_PROBER=false|' /etc/default/grub
-    sed -i 's|^GRUB_TIMEOUT_STYLE=hidden|#GRUB_TIMEOUT_STYLE=hidden|' /etc/default/grub
-    # Install GRUB to MBR (loop handles multi-disk md arrays)
-    for d in ${disk}; do
+    if [ "$kind" = "efi" ]; then
         grub-install \
-          --target=i386-pc \
-          --recheck \
-          --boot-directory=/boot \
-          ${d}
-    done
-    # Generate GRUB configuration
+          --target="$target" \
+          --efi-directory=/boot \
+          --bootloader-id=MYKYcorp_GRUB \
+          --recheck $grubstate
+    else
+        for d in ${disk}; do
+            grub-install \
+              --target="$target" \
+              --recheck \
+              --boot-directory=/boot \
+              ${d}
+        done
+    fi
     grub-mkconfig -o /boot/grub/grub.cfg
 EOF
 }
+
+install_grub()      { grub_run efi x86_64-efi; }
+install_grubcursed(){ grub_run efi i386-efi; }
+install_grub_bios() { grub_run bios i386-pc; }
 
 create_rootfs_archive() {
     print_step "Creating rootfs archive at $archive_output_path..."
