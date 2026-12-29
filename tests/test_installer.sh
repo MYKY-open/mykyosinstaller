@@ -364,13 +364,33 @@ assert_eq "alpha" "$MENU_RESULT" "ui_menu: captures the chosen tag"
 [[ "$(cat "$WFILE")" != *--scrolltext* ]] && ok "ui_menu: --scrolltext absent (scrollbar no longer steals focus)" || bad "ui_menu: --scrolltext present"
 
 # --- ui_msg: no --scrolltext, box height follows the message ---
-eval "$(extract "$ROOT_DIR/mykyosinstaller.sh" ui_msg)"
+eval "$(extract "$ROOT_DIR/mykyosinstaller.sh" ui_msg ui_text_height ui_yesno ui_yesno_safe)"
 whiptail() { printf '%s\n' "$*" > "$WFILE"; return 0; }
 ui_msg "MyTitle" $'line one\nline two\nline three'
 assert_eq "$(printf '%s' "--title MyTitle --msgbox " ; printf '%s' $'line one\nline two\nline three'; printf '%s' " 9 80")" "$(cat "$WFILE")" "ui_msg: short message -> height 9, --msgbox, no --scrolltext"
 ui_msg "MyTitle" $'l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10\nl11\nl12\nl13'
-assert_eq "18" "$(awk 'END { print $(NF-1) }' "$WFILE")" "ui_msg: 13-line message -> height 18 (lines+5)"
+assert_eq "19" "$(awk 'END { print $(NF-1) }' "$WFILE")" "ui_msg: 13-line message -> height 19 (lines+6)"
+
+# --- ui_text_height: covers wrapped text (fixes clipped confirm/msg text) ---
+assert_eq "9" "$(ui_text_height "one line" 80)" "ui_text_height: single line floors at 9"
+CONFIRM_TEXT_T="Proceed with installation?
+
+This will FORMAT the partitions marked FORMAT above. Everything on them is destroyed."
+assert_eq "10" "$(ui_text_height "$CONFIRM_TEXT_T" 70)" "ui_text_height: 4 wrapped lines at 66 cols -> 10 rows (not clipped)"
+assert_eq "10" "$(ui_text_height "$(printf 'x%.0s' {1..200})" 70)" "ui_text_height: 200-char single line folded to 4 lines -> 10"
+
+# --- ui_yesno / ui_yesno_safe: height follows the message, safe defaults No ---
+ui_yesno "Confirm" "$CONFIRM_TEXT_T"
+assert_eq "10 70" "$(awk 'END { print $(NF-1), $NF }' "$WFILE")" "ui_yesno: confirm box gets height 10 width 70"
+[[ "$(cat "$WFILE")" == *"--yesno "* && "$(cat "$WFILE")" != *--defaultno* ]] && ok "ui_yesno: plain yesno, no --defaultno" || bad "ui_yesno: wrong flags"
+ui_yesno_safe "Confirm" "$CONFIRM_TEXT_T"
+[[ "$(cat "$WFILE")" == *"--yesno --defaultno"* ]] && ok "ui_yesno_safe: --defaultno present" || bad "ui_yesno_safe: missing --defaultno"
 rm -f "$WFILE"
+
+# the destructive confirm + cancel prompt + uarch warning ask with No as default
+grep -q 'ui_yesno "Confirm"' "$ROOT_DIR/mykyosinstaller.sh" && bad "Confirm still defaults to Yes" || ok "final Confirm uses safe default (No)"
+grep -q 'ui_yesno "Pacman"' "$ROOT_DIR/mykyosinstaller.sh" && bad "uarch warning still defaults to Yes" || ok "uarch warning uses safe default (No)"
+grep -q 'ui_yesno "Disk planner" "Cancel installation?"' "$ROOT_DIR/mykyosinstaller.sh" && bad "Cancel prompt still defaults to Yes" || ok "Cancel prompt uses safe default (No)"
 
 echo
 echo "PASS=$PASS FAIL=$FAIL"

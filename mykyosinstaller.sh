@@ -56,21 +56,29 @@ ui_input() { # ui_input TITLE PROMPT [DEFAULT]
 ui_password() { # ui_password TITLE PROMPT
     PASSWORD_RESULT=$(whiptail --title "$1" --passwordbox "$2" 9 70 3>&1 1>&2 2>&3)
 }
-ui_yesno() { # returns 0 on Yes
-    whiptail --title "$1" --yesno "$2" 9 70
-}
-ui_yesno_safe() { # like ui_yesno but default answer is No (for destructive stuff)
-    whiptail --title "$1" --yesno --defaultno "$2" 9 70
-}
-ui_msg() {
-    # Same trap: --scrolltext steals focus (Enter does nothing until Tab),
-    # so grow the box to fit the message instead of adding a scrollbar.
+# Rows needed for a msgbox/yesno whose TEXT is wrapped at WIDTH columns.
+# Measured against whiptail: 6 rows of chrome (border + button rows) is the
+# minimum that does not clip the last line of a wrapped message; 5 clips it.
+# Clamped 9..30 so the box still fits typical terminals (newt clamps
+# oversized boxes itself).
+ui_text_height() { # ui_text_height TEXT WIDTH
     local lines h
-    lines=$(printf '%s\n' "$2" | awk 'END { print NR }')
-    h=$(( lines + 5 ))
+    lines=$(printf '%s\n' "$1" | fold -s -w "$(( $2 - 4 ))" | awk 'END { print NR }')
+    h=$(( lines + 6 ))
     (( h < 9 )) && h=9
     (( h > 30 )) && h=30
-    whiptail --title "$1" --msgbox "$2" "$h" 80
+    printf '%s\n' "$h"
+}
+ui_yesno() { # returns 0 on Yes
+    whiptail --title "$1" --yesno "$2" "$(ui_text_height "$2" 70)" 70
+}
+ui_yesno_safe() { # like ui_yesno but default answer is No (for destructive stuff)
+    whiptail --title "$1" --yesno --defaultno "$2" "$(ui_text_height "$2" 70)" 70
+}
+ui_msg() {
+    # --scrolltext steals focus (its scrollbar widget eats Enter until Tab),
+    # so the box grows to fit the message instead of adding a scrollbar.
+    whiptail --title "$1" --msgbox "$2" "$(ui_text_height "$2" 80)" 80
 }
 
 # ============================================================================
@@ -582,7 +590,7 @@ partition_editor() {
             plan_prompt="Plan: ${#MOUNTS[@]} assignment(s), ${#RAIDSETS[@]} RAID set(s).\n$plan_prompt"
         fi
         if ! ui_menu "Disk planner" "$plan_prompt" "${items[@]}"; then
-            ui_yesno "Disk planner" "Cancel installation?" && die "Installation cancelled."
+            ui_yesno_safe "Disk planner" "Cancel installation?" && die "Installation cancelled."
             continue
         fi
 
@@ -793,7 +801,7 @@ case $pacman_config_choice in
   V4) pacman_config="-C ./pacmanconf/cachyV4.conf" ;;
 esac
 if [[ "$pacman_config_choice" == V* ]] && (( HOST_RANK < $(uarch_rank "v${pacman_config_choice#V}") )); then
-    ui_yesno "Pacman" "WARNING: x86-64-v${pacman_config_choice#V} repo needs newer CPU than this PC ($HOST_UARCH).\nPackages may crash with illegal instruction.\n\nUse it anyway?" || die "Installation cancelled."
+    ui_yesno_safe "Pacman" "WARNING: x86-64-v${pacman_config_choice#V} repo needs newer CPU than this PC ($HOST_UARCH).\nPackages may crash with illegal instruction.\n\nUse it anyway?" || die "Installation cancelled."
 fi
 
 # Kernel
@@ -878,7 +886,7 @@ if [[ "$INSTALL_MODE" == "partitions" ]]; then
 else
     CONFIRM_TEXT="Proceed with generating rootfs archive?"
 fi
-ui_yesno "Confirm" "$CONFIRM_TEXT" || { echo "Installation cancelled."; exit 0; }
+ui_yesno_safe "Confirm" "$CONFIRM_TEXT" || { echo "Installation cancelled."; exit 0; }
 
 # ============================================================================
 # Execution
