@@ -359,8 +359,17 @@ whiptail() { printf '%s\n' "$*" > "$WFILE"; printf 'alpha\n' >&2; return 0; }
 eval "$(extract "$ROOT_DIR/mykyosinstaller.sh" ui_menu)"
 MENU_RESULT=""
 ui_menu "MyTitle" "MyPrompt" "alpha" "first entry" "beta" "second entry"
-assert_eq "--title MyTitle --scrolltext --default-item alpha --menu MyPrompt 10 78 2 alpha first entry beta second entry" "$(cat "$WFILE")" "ui_menu: --default-item points at first tag (no Tab needed)"
+assert_eq "--title MyTitle --default-item alpha --menu MyPrompt 10 78 2 alpha first entry beta second entry" "$(cat "$WFILE")" "ui_menu: --default-item points at first tag, no --scrolltext"
 assert_eq "alpha" "$MENU_RESULT" "ui_menu: captures the chosen tag"
+[[ "$(cat "$WFILE")" != *--scrolltext* ]] && ok "ui_menu: --scrolltext absent (scrollbar no longer steals focus)" || bad "ui_menu: --scrolltext present"
+
+# --- ui_msg: no --scrolltext, box height follows the message ---
+eval "$(extract "$ROOT_DIR/mykyosinstaller.sh" ui_msg)"
+whiptail() { printf '%s\n' "$*" > "$WFILE"; return 0; }
+ui_msg "MyTitle" $'line one\nline two\nline three'
+assert_eq "$(printf '%s' "--title MyTitle --msgbox " ; printf '%s' $'line one\nline two\nline three'; printf '%s' " 9 80")" "$(cat "$WFILE")" "ui_msg: short message -> height 9, --msgbox, no --scrolltext"
+ui_msg "MyTitle" $'l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10\nl11\nl12\nl13'
+assert_eq "18" "$(awk 'END { print $(NF-1) }' "$WFILE")" "ui_msg: 13-line message -> height 18 (lines+5)"
 rm -f "$WFILE"
 
 echo

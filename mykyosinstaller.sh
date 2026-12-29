@@ -42,11 +42,13 @@ ui_menu() { # ui_menu TITLE PROMPT tag desc [tag desc...]
     local count=$(( $# / 2 ))
     local h=$(( count + 8 )); (( h > 26 )) && h=26
     local lh=$(( count )); (( lh > 14 )) && lh=14
-    # newt puts the initial focus on the buttons (OK/Cancel) unless a default
-    # item is given - point it at the first entry so the cursor starts in the
-    # list and Tab is not needed before picking.
+    # NO --scrolltext here: it adds a scrollbar widget to the box and newt
+    # gives that widget the initial focus, so arrows/Enter do nothing in the
+    # list until you Tab (verified: plain --menu handles Down+Enter at once,
+    # --scrolltext --menu times out). --default-item still pins the cursor to
+    # the first entry.
     local first="${1:-}"
-    MENU_RESULT=$(whiptail --title "$title" --scrolltext --default-item "$first" --menu "$prompt" "$h" 78 "$lh" "${@}" 3>&1 1>&2 2>&3)
+    MENU_RESULT=$(whiptail --title "$title" --default-item "$first" --menu "$prompt" "$h" 78 "$lh" "${@}" 3>&1 1>&2 2>&3)
 }
 ui_input() { # ui_input TITLE PROMPT [DEFAULT]
     INPUT_RESULT=$(whiptail --title "$1" --inputbox "$2" 9 70 "${3:-}" 3>&1 1>&2 2>&3)
@@ -61,7 +63,14 @@ ui_yesno_safe() { # like ui_yesno but default answer is No (for destructive stuf
     whiptail --title "$1" --yesno --defaultno "$2" 9 70
 }
 ui_msg() {
-    whiptail --title "$1" --msgbox --scrolltext "$2" 22 80
+    # Same trap: --scrolltext steals focus (Enter does nothing until Tab),
+    # so grow the box to fit the message instead of adding a scrollbar.
+    local lines h
+    lines=$(printf '%s\n' "$2" | awk 'END { print NR }')
+    h=$(( lines + 5 ))
+    (( h < 9 )) && h=9
+    (( h > 30 )) && h=30
+    whiptail --title "$1" --msgbox "$2" "$h" 80
 }
 
 # ============================================================================
@@ -566,7 +575,13 @@ partition_editor() {
         items+=("load" "Load plan from file")
         items+=("done" "Done - continue with these")
 
-        if ! ui_menu "Disk planner" "Current plan:\n$(planner_summary)" "${items[@]}"; then
+        # short prompt only: the assignment/RAID details are the menu items
+        # themselves (a long prompt would be clipped without --scrolltext)
+        local plan_prompt="Select an entry (number = remove) or an action:"
+        if [[ ${#RAIDSETS[@]} -gt 0 ]]; then
+            plan_prompt="Plan: ${#MOUNTS[@]} assignment(s), ${#RAIDSETS[@]} RAID set(s).\n$plan_prompt"
+        fi
+        if ! ui_menu "Disk planner" "$plan_prompt" "${items[@]}"; then
             ui_yesno "Disk planner" "Cancel installation?" && die "Installation cancelled."
             continue
         fi
