@@ -660,8 +660,10 @@ cat << SYSCTL > /etc/sysctl.d/99-performance.conf
 # improvements
 vm.swappiness = $SWAPPINESS
 vm.vfs_cache_pressure = 50
-vm.dirty_background_ratio = 5
-vm.dirty_ratio = 10
+# vm.dirty_ratio/dirty_background_ratio intentionally NOT set here:
+# cachyos-settings' 70-cachyos-settings.conf sets byte-based limits
+# (dirty_background_bytes=64M, dirty_bytes=256M) and writing the *_ratio
+# knobs would zero those out (same kernel state).
 kernel.split_lock_mitigate=0
 
 # Optimization: Reduce VM statistic update frequency
