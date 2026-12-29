@@ -556,7 +556,7 @@ chroot_into_system() {
     print_step "Chrooting into the new system at $INSTALL_POINT..."
     arch-chroot $INSTALL_POINT /bin/bash <<EOF
 # print_step does not exist inside the chroot shell - define it here
-print_step() { echo -e "\n\033[1;32m=> $1\033[0m"; }
+print_step() { echo -e "\n\033[1;32m=> \$1\033[0m"; }
 
 # Basic setup
 print_step "Setting up timezone and clock..."
@@ -629,7 +629,7 @@ if [ -x /usr/bin/zsh ]; then
 else
     USERSHELL=/bin/bash
 fi
-useradd -m -G wheel -s $USERSHELL $username
+useradd -m -G wheel -s \$USERSHELL $username
 
 # Configure sudo for the wheel group
 echo "Configuring sudo for the wheel group..."
@@ -929,7 +929,7 @@ grub_run() { # grub_run KIND TARGET - efi: x86_64-efi/i386-efi, bios: i386-pc
               --target="$target" \
               --recheck \
               --boot-directory=/boot \
-              ${d}
+              \${d}
         done
     fi
     grub-mkconfig -o /boot/grub/grub.cfg

@@ -58,12 +58,15 @@ lsblk() {
     case "$*" in
         *"-o MOUNTPOINT"*) printf '%s\n' "${FAKE_LSBLK_MOUNTS:-}" ;;
         *"NAME,SIZE,TYPE"*) printf '%s\n' "${FAKE_LSBLK_DISKS:-}" ;;
+        *"PKNAME"*)        printf '%s\n' "${FAKE_PKNAME:-sda}" ;;
         *) return 0 ;;
     esac
     return 0
 }
 CFDISK_LOG=""
 cfdisk() { CFDISK_LOG+="$*"$'\n'; }
+CHROOT_CALLS=()
+arch-chroot() { CHROOT_CALLS+=("$(cat)"); return 0; }
 
 # format_all instrumentation: cryptsetup records args + the exact stdin bytes
 # it would have keyed with; everything else that touches disks is a no-op.
@@ -107,6 +110,7 @@ blkid() {
         UUID:/dev/sdb1)                         echo "UUID_LUKS_HOME" ;;
         UUID:/dev/mapper/crypt-home)            echo "UUID_HOME_FS" ;;
         UUID:/dev/sdc1)                         echo "UUID_SWAP" ;;
+        PARTUUID:/dev/sda2)                     echo "PARTUUID_SDA2" ;;
         UUID:/dev/md/md0)                       echo "UUID_MD0" ;;
     esac
     return 0
@@ -391,6 +395,31 @@ rm -f "$WFILE"
 grep -q 'ui_yesno "Confirm"' "$ROOT_DIR/mykyosinstaller.sh" && bad "Confirm still defaults to Yes" || ok "final Confirm uses safe default (No)"
 grep -q 'ui_yesno "Pacman"' "$ROOT_DIR/mykyosinstaller.sh" && bad "uarch warning still defaults to Yes" || ok "uarch warning uses safe default (No)"
 grep -q 'ui_yesno "Disk planner" "Cancel installation?"' "$ROOT_DIR/mykyosinstaller.sh" && bad "Cancel prompt still defaults to Yes" || ok "Cancel prompt uses safe default (No)"
+
+# --- grub_run BIOS: inner ${d} must survive OUTER heredoc expansion ---
+eval "$(extract "$ROOT_DIR/archinstallfunctions.sh" grub_run)"
+CHROOT_CALLS=(); FAKE_PKNAME="sda"
+MOUNTS=(); RAIDSETS=(); encryption="no"; root_partition="/dev/sda2"; root_device=""
+INSTALL_POINT=$(mktemp -d); grubstate=""; KERNEL_PARAMS="testparams"
+grub_run bios i386-pc
+BODY="${CHROOT_CALLS[0]:-}"
+[[ "$BODY" == *'for d in /dev/sda; do'* ]] && ok "grub_run bios: loops over parent disk /dev/sda" || bad "grub_run bios: disk missing from loop"
+[[ "$BODY" == *'${d}'* ]] && ok 'grub_run bios: ${d} left for the chroot shell' || bad 'grub_run bios: ${d} was eaten by outer expansion (grub-install gets no device)'
+[[ "$BODY" == *'--target="i386-pc"'* ]] && ok "grub_run bios: target propagated" || bad "grub_run bios: target missing"
+
+# --- chroot heredoc: inner vars (\$USERSHELL, \$1) must not be eaten by the outer shell ---
+eval "$(extract "$ROOT_DIR/archinstallfunctions.sh" chroot_into_system)"
+MOUNTS=("/dev/sda2|/|ext4|yes|no"); RAIDSETS=(); INSTALL_MODE=partitions
+INSTALL_POINT=$(mktemp -d); mkdir -p "$INSTALL_POINT/etc" "$INSTALL_POINT/usr/lib/modules"
+encryption="no"; filesystem=ext4; root_partition="/dev/sda2"; root_device=""
+HOSTNAME=testhost; TIMEZONE=Europe/Prague; LOCALE=en_US.UTF-8; KEYMAP=us
+username=testuser; root_password=rootpw; user_password=userpw
+SWAPPINESS=100; TCP_CONGESTION_CONTROL=bbr3
+CHROOT_CALLS=()
+chroot_into_system
+BODY="${CHROOT_CALLS[0]:-}"
+[[ "$BODY" == *'useradd -m -G wheel -s $USERSHELL testuser'* ]] && ok 'chroot: useradd keeps $USERSHELL for the inner shell' || bad 'chroot: $USERSHELL eaten by outer expansion'
+[[ "$BODY" == *'=> $1'* ]] && ok 'chroot: inner print_step keeps $1' || bad 'chroot: inner print_step $1 eaten'
 
 echo
 echo "PASS=$PASS FAIL=$FAIL"
