@@ -6,10 +6,11 @@ This project is meant to be my personal installer, and also is meant to teach me
 
 # Usage
 
-1.  Boot into a CachyOS live environment. Pure Arch won't work.
-2.  Partition your drives manually using a tool like `cfdisk` or `gparted`. This script does not handle partitioning.
+1.  Boot into a CachyOS live environment. Pure Arch won't work (CachyOS repos/mirrors).
+2.  Create the partitions you want with `cfdisk`, `gparted`, whatever - the installer does not partition,
+    but it does wipe/format, LUKS-encrypt, assemble RAID and write fstab for them.
     *   **Note on partitioning:** For the boot partition (EFI System Partition), down to 90MB will do for single kernel install, but you should pick around 256MB.
-3.  Clone this repo:
+3.  Clone this repo (with submodules):
     ```bash
     git clone --recursive https://github.com/MYKY-open/mykyosinstaller.git
     cd mykyosinstaller
@@ -18,15 +19,29 @@ This project is meant to be my personal installer, and also is meant to teach me
     ```bash
     sudo ./mykyosinstaller.sh
     ```
-5.  Answer the questions. The script will ask you to specify which partitions to use.
+5.  Answer the questions. Two modes:
+    *   **partitions** - TUI disk planner: assign partitions to `/`, `/boot`, `/home`, `swap`, custom
+        mountpoints or bind mounts; per-partition filesystem (ext4/btrfs/f2fs, `/boot` is always FAT ESP),
+        LUKS, format-or-keep; RAID 0/1/5/10 on top; save/load the plan to a file. Then kernel, bootloader
+        (systemd-boot / GRUB EFI / GRUB 32-bit EFI / GRUB BIOS), desktop, zram and user setup.
+    *   **archive** - build a rootfs `.tar.gz`/`.tar.xz`/`.tar.zst` instead of installing to disks.
 
 # Requirements
 
-pacstrap, filesystem tools.
+`pacstrap`, `arch-chroot`, `whiptail`, `cryptsetup`, `mdadm`, `rsync`, `lsblk`/`blkid` (util-linux),
+partition/filesystem tools (`e2fsprogs`, `btrfs-progs`, `f2fs-tools`, `dosfstools`) and network access.
+
+# Tests
+
+Offline harness in `tests/` stubs whiptail/disks and unit-tests the installer logic:
+
+```bash
+bash tests/test_installer.sh      # prints PASS/FAIL per check
+```
 
 # Attribution
 
-This project includes [CachyOS-Settings](https://github.com/CachyOS/CachyOS-Settings) 
+This project includes [CachyOS-Settings](https://github.com/CachyOS/CachyOS-Settings)
 by the CachyOS team, licensed under GPL-3.
 
 # License

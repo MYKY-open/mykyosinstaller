@@ -36,7 +36,7 @@ ui_msg()        { MSG_LOG+="$2"$'\n'; }
 ui_password()   { PASSWORD_RESULT="${ANSWER_PASSWORD:-}"; }
 ui_yesno()      { [[ "${ANSWER_CANNED:-}" == "yes" ]]; }
 ui_yesno_safe() { [[ "${ANSWER_CANNED:-}" == "yes" ]]; }
-ask_password()  { printf -v "$2" '%s' "${ANSWER_PASSWORD:-}"; }
+ask_password()  { printf -v "$2" '%s' "${ANSWER_PASSWORD:-}"; PASSWORD_RESULT="${ANSWER_PASSWORD:-}"; }
 print_step()    { :; }
 die()           { DIE_LOG+="$*"$'\n'; return 1; }
 
@@ -52,6 +52,30 @@ mount() {
 }
 mountpoint() { return 0; }
 swapon()     { SWAP_LOG+="$1"$'\n'; }
+
+# format_all instrumentation: cryptsetup records args + the exact stdin bytes
+# it would have keyed with; everything else that touches disks is a no-op.
+# NOTE: files, not variables - cryptsetup runs in the left side of a pipeline
+# (printf | cryptsetup), so variable writes would be lost in the subshell.
+CRYPT_STDIN_LOG=""; CRYPT_ARGS_LOG=""
+cryptsetup() {
+    local a
+    for a in "$@"; do printf '%s ' "$a" >> "$CRYPT_ARGS_LOG"; done
+    printf '\n' >> "$CRYPT_ARGS_LOG"
+    cat >> "$CRYPT_STDIN_LOG"
+    return 0
+}
+prepare_partition() { :; }
+create_raid_arrays() { :; }
+mkfs.ext4()  { :; }
+mkfs.btrfs() { :; }
+mkfs.f2fs()  { :; }
+mkfs.fat()   { :; }
+mkswap()     { :; }
+wipefs()     { :; }
+udevadm()    { :; }
+sync()       { :; }
+blockdev()   { echo 104857600; }
 
 # blkid -s UUID -o value <dev>
 # fake device table: sda2 root (plain or LUKS-opened as /dev/mapper/mykyos),
@@ -92,7 +116,7 @@ CRYPTROOT_NAME="mykyos"; KEYFILE_DIR=""
 
 # ---------- load code under test ----------
 eval "$(extract "$ROOT_DIR/mykyosinstaller.sh" primary_of snap_raid_count plan_save plan_load validate_hostname validate_username validate_plan)"
-eval "$(extract "$ROOT_DIR/archinstallfunctions.sh" real_dev crypt_name root_is_encrypted mount_opts_for mount_one mount_all generate_fstab)"
+eval "$(extract "$ROOT_DIR/archinstallfunctions.sh" real_dev crypt_name root_is_encrypted mount_opts_for mount_one mount_all generate_fstab format_all resolve_root_ids)"
 
 # =============================== tests ===============================
 
@@ -106,6 +130,7 @@ validate_username "user_1" && ok "username ok1" || bad "username ok1"
 validate_username "_a" && ok "username ok2" || bad "username ok2"
 ! validate_username "9bad" && ok "username rejects leading digit" || bad "username rejects leading digit"
 ! validate_username "" && ok "username rejects empty" || bad "username rejects empty"
+! validate_username "root" && ok "username rejects root" || bad "username rejects root"
 validate_username "u" && ok "username single char passes" || bad "username single char passes"
 
 # --- snap_raid_count: counter must land above any existing md name ---
@@ -207,6 +232,85 @@ CRYPTTAB=$(cat "$INSTALL_POINT/etc/crypttab")
 assert_eq "# <name>  <LUKS UUID>  <keyfile>  <options>
 crypt-home  UUID=UUID_LUKS_HOME  /etc/cryptsetup-keys.d/crypt-home.key  luks,discard" "$CRYPTTAB" "crypttab: keyfile when root is encrypted"
 rm -rf "$INSTALL_POINT"
+
+# --- format_all: LUKS key material must NOT carry a trailing newline ---
+# (a herestring/echo adds \n and --key-file=- takes stdin bytes literally,
+#  so the boot prompt - which strips the newline - could never unlock it)
+CRYPT_STDIN_LOG=$(mktemp); CRYPT_ARGS_LOG=$(mktemp)
+MOUNTS=("/dev/sda2|/|ext4|yes|yes")
+RAIDSETS=()
+root_device=""; root_partition="/dev/sda2"; encryption="yes"; filesystem="ext4"
+ANSWER_PASSWORD="secret"
+format_all
+assert_eq "12" "$(wc -c < "$CRYPT_STDIN_LOG")" "format_all pipes passphrase without trailing newline (2x6 bytes)"
+assert_eq "0" "$(wc -l < "$CRYPT_STDIN_LOG")" "format_all stdin to cryptsetup has zero newline bytes"
+ARGS=$(cat "$CRYPT_ARGS_LOG")
+[[ "$ARGS" == luksFormat* && "$ARGS" == *"open /dev/sda2 mykyos --key-file=- "* ]] \
+    && ok "format_all: luksFormat + open with expected args" \
+    || bad "format_all: unexpected cryptsetup args ($ARGS)"
+rm -f "$CRYPT_STDIN_LOG" "$CRYPT_ARGS_LOG"
+
+# --- resolve_root_ids: kept (never formatted) RAID root ---
+# planner stores md:md0, format_all only rewrites it when formatting, so
+# both spellings must resolve to the filesystem UUID (md has no PARTUUID)
+MOUNTS=(); RAIDSETS=(); encryption="no"
+root_partition="/dev/md/md0"; root_device=""
+resolve_root_ids
+assert_eq "root=UUID=UUID_MD0" "$ROOT_PARAM" "resolve_root_ids: /dev/md/md0 root uses fs UUID"
+root_partition="md:md0"; root_device=""
+resolve_root_ids
+assert_eq "root=UUID=UUID_MD0" "$ROOT_PARAM" "resolve_root_ids: md:md0 spelling also resolves"
+
+# --- install_base_system: adpackages reach mini/none, microcode, pico base ---
+eval "$(extract "$ROOT_DIR/archinstallfunctions.sh" install_base_system)"
+pacstrap() { PACSTRAP_LOG="$*"; }
+run_base() { # run_base <desktop> [kernel]
+    desktop_environment="$1"; kernel_package="${2:-linux-cachyos}"
+    pacman_config="-C ./pacmanconf/cachyV2.conf"; adpackages="vim htop"
+    MOUNTS=("/dev/sda2|/|ext4|yes|no"); RAIDSETS=(); filesystem="ext4"; encryption="no"
+    enable_zram="no"; INSTALL_POINT="/tmp/x"
+    PACSTRAP_LOG=""; install_base_system
+}
+run_base mini
+[[ " $PACSTRAP_LOG " == *" vim htop "* ]] && ok "mini keeps adpackages" || bad "mini drops adpackages ($PACSTRAP_LOG)"
+run_base none
+[[ " $PACSTRAP_LOG " == *" vim htop "* ]] && ok "none keeps adpackages" || bad "none drops adpackages ($PACSTRAP_LOG)"
+run_base pico
+[[ " $PACSTRAP_LOG " == *" base "* ]] && ok "pico includes base" || bad "pico missing base ($PACSTRAP_LOG)"
+if grep -qm1 'vendor_id' /proc/cpuinfo; then
+    if [[ "$PACSTRAP_LOG" == *intel-ucode* || "$PACSTRAP_LOG" == *amd-ucode* ]]; then
+        ok "microcode package matches CPU vendor"
+    else
+        bad "microcode package missing ($PACSTRAP_LOG)"
+    fi
+fi
+
+# --- create_raid_arrays: keep (fmt=no) assembles instead of wiping members ---
+eval "$(extract "$ROOT_DIR/archinstallfunctions.sh" create_raid_arrays)"
+MDADM_LOG=""
+mdadm() {
+    MDADM_LOG+="$*"$'\n'
+    [[ "$1" == "--assemble" ]] && return "${MDADM_ASSEMBLE_RC:-0}"
+    return 0
+}
+wipefs() { WIPEFS_LOG+="$*"$'\n'; }
+WIPEFS_LOG=""
+RAIDSETS=("md0|1|/dev/sdd /dev/sde")
+MOUNTS=("/dev/sda2|/|ext4|yes|no" "md:md0|/home|btrfs|no|no")
+MDADM_LOG=""; MDADM_ASSEMBLE_RC=0; create_raid_arrays
+[[ "$MDADM_LOG" == "--assemble"* ]] && ok "create_raid_arrays: keep -> assemble" || bad "create_raid_arrays: keep did not assemble ($MDADM_LOG)"
+[[ -z "$WIPEFS_LOG" ]] && ok "create_raid_arrays: keep path wipes nothing" || bad "create_raid_arrays: keep path wiped members ($WIPEFS_LOG)"
+MDADM_LOG=""; MDADM_ASSEMBLE_RC=1; create_raid_arrays && bad "create_raid_arrays: failed assemble must fail" || ok "create_raid_arrays: failed assemble returns 1"
+MOUNTS=("/dev/sda2|/|ext4|yes|no" "md:md0|/home|btrfs|yes|no")
+MDADM_LOG=""; WIPEFS_LOG=""; MDADM_ASSEMBLE_RC=0; create_raid_arrays
+[[ "$MDADM_LOG" == "--create"* && "$WIPEFS_LOG" == *"/dev/sdd"* ]] && ok "create_raid_arrays: format -> create + wipe" || bad "create_raid_arrays: format path wrong ($MDADM_LOG / $WIPEFS_LOG)"
+
+# --- grep guard: no herestring-quoted key-file left in the installer ---
+if grep -rn 'key-file=- <<<' "$ROOT_DIR"/archinstallfunctions.sh "$ROOT_DIR"/mykyosinstaller.sh >/dev/null 2>&1; then
+    bad "herestring LUKS key still present"
+else
+    ok "no herestring key-file=- left"
+fi
 
 echo
 echo "PASS=$PASS FAIL=$FAIL"

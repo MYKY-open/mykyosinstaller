@@ -1,4 +1,8 @@
 #!/bin/bash
+# Run from the project root: ./pacmanconf, ./cachyos-settings, ./home and
+# ./archinstallfunctions.sh are all resolved relative to the repo.
+SCRIPT_DIR=$(dirname "$(readlink -f "$0")")
+cd "$SCRIPT_DIR" || exit 1
 # Log stdout to a file (stderr stays on the tty so the whiptail TUI keeps drawing)
 LOGFILE=/tmp/mykyos-install.log
 exec > >(tee -a "$LOGFILE")
@@ -15,6 +19,7 @@ BTRFS_MOUNT_OPTIONS_HDD="autodefrag,noatime,compress=zstd:3,space_cache=v2"
 
 F2FS_MOUNT_OPTIONS="defaults,noatime,lazytime,discard,flush_merge,inline_xattr,inline_data,inline_dentry,mode=adaptive,compress_algorithm=zstd:6,compress_cache"
 F2FS_FORMAT_FEATURES="extra_attr,inode_checksum,sb_checksum,compression"
+# barrier=0 + commit=60 trade crash safety for speed on this machine's disks.
 EXT4_MOUNT_OPTIONS="noatime,commit=60,barrier=0"
 
 # ============================================================================
@@ -245,7 +250,7 @@ plan_load() {
 }
 
 validate_hostname() { [[ "$1" =~ ^[a-zA-Z0-9][a-zA-Z0-9-]{0,61}$ ]]; }
-validate_username() { [[ "$1" =~ ^[a-z_][a-z0-9_-]{0,30}$ ]]; }
+validate_username() { [[ "$1" != "root" ]] && [[ "$1" =~ ^[a-z_][a-z0-9_-]{0,30}$ ]]; }
 
 planner_summary() {
     if [[ ${#RAIDSETS[@]} -gt 0 ]]; then
@@ -567,6 +572,10 @@ partition_editor() {
     for spec in "${MOUNTS[@]}"; do
         if [[ $(cut -d'|' -f2 <<<"$spec") == "/" ]]; then
             root_partition=$(cut -d'|' -f1 <<<"$spec")
+            # normalize RAID references (md:md0 -> /dev/md/md0) so every
+            # consumer (root_is_encrypted, resolve_root_ids, initramfs hook)
+            # sees the real device node even for a kept (unformatted) array
+            [[ "$root_partition" == md:* ]] && root_partition="/dev/md/${root_partition#md:}"
             filesystem=$(cut -d'|' -f3 <<<"$spec")
             encryption=$(cut -d'|' -f5 <<<"$spec")
             break
@@ -583,6 +592,8 @@ ask_password() { # ask_password TITLE VARNAME
         pass2="$PASSWORD_RESULT"
         if [[ -z "$pass1" ]]; then
             ui_msg "$1" "Password cannot be empty."
+        elif [[ "$pass1" == *$'\n'* || "$pass1" == *$'\r'* ]]; then
+            ui_msg "$1" "Password cannot contain line breaks."
         elif [[ "$pass1" != "$pass2" ]]; then
             ui_msg "$1" "Passwords do not match, try again."
         else

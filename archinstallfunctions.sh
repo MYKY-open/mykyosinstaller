@@ -97,7 +97,7 @@ real_dev() {
 }
 
 create_raid_arrays() {
-    local set name level members node d
+    local set name level members node d spec mdev mfmt keep
     [[ ${#RAIDSETS[@]} -gt 0 ]] || return 0
     for set in "${RAIDSETS[@]}"; do
         IFS='|' read -r name level members <<<"$set"
@@ -108,12 +108,27 @@ create_raid_arrays() {
             echo "RAID array $node already exists, reusing it."
             continue
         fi
+        # Plan says keep (fmt != yes) for this array -> assemble the existing
+        # array instead of creating a new one (creating would wipe members).
+        keep=""
+        for spec in "${MOUNTS[@]}"; do
+            IFS='|' read -r mdev _ _ mfmt _ <<<"$spec"
+            [[ "$mdev" == "md:$name" && "$mfmt" != "yes" ]] && keep="yes"
+        done
+        if [[ -n "$keep" ]]; then
+            print_step "Assembling existing RAID array $node (plan says keep)..."
+            if ! mdadm --assemble "$node" "${devs[@]}"; then
+                echo "Error: could not assemble $node - refusing to create (members would be wiped)."
+                return 1
+            fi
+            continue
+        fi
         print_step "Creating RAID$level array $node (${#devs[@]} disks: ${devs[*]})..."
         # stale md superblocks would block assembly
         for d in "${devs[@]}"; do
             wipefs -af "$d" >/dev/null 2>&1 || true
         done
-        mdadm --create "$node" --level="$level" --raid-devices="${#devs[@]}" --run "${devs[@]}"
+        mdadm --create "$node" --level="$level" --raid-devices="${#devs[@]}" --run "${devs[@]}" || return 1
     done
     udevadm settle
 }
@@ -145,7 +160,7 @@ mount_opts_for() {
 
 format_all() {
     local spec dev mnt fs fmt enc
-    create_raid_arrays
+    create_raid_arrays || return 1
     for spec in "${MOUNTS[@]}"; do
         IFS='|' read -r dev mnt fs fmt enc <<<"$spec"
         if [[ "$fs" == "inherit" ]]; then
@@ -165,8 +180,12 @@ format_all() {
             if [[ "$mnt" == "/" ]]; then
                 root_partition="$dev"
                 print_step "Encrypting root partition $dev with LUKS..."
-                cryptsetup luksFormat "$dev" --key-file=- <<<"$pass" || die "LUKS format failed on $dev"
-                cryptsetup open "$dev" "$CRYPTROOT_NAME" --key-file=- <<<"$pass" || die "LUKS open failed on $dev"
+                # printf '%s', NOT <<<"$pass": a herestring appends a newline,
+                # and --key-file=- takes stdin bytes literally -> the stored key
+                # would be "pass\n" and the boot prompt (newline stripped)
+                # could never unlock it.
+                printf '%s' "$pass" | cryptsetup luksFormat "$dev" --key-file=- || die "LUKS format failed on $dev"
+                printf '%s' "$pass" | cryptsetup open "$dev" "$CRYPTROOT_NAME" --key-file=- || die "LUKS open failed on $dev"
                 root_device="/dev/mapper/$CRYPTROOT_NAME"
                 dev="$root_device"
             else
@@ -175,8 +194,8 @@ format_all() {
                 # the passphrase typed here is asked for at every boot.
                 cname=$(crypt_name "$mnt")
                 print_step "Encrypting $dev ($mnt) with LUKS as /dev/mapper/$cname..."
-                cryptsetup luksFormat "$dev" --key-file=- <<<"$pass" || die "LUKS format failed on $dev"
-                cryptsetup open "$dev" "$cname" --key-file=- <<<"$pass" || die "LUKS open failed on $dev"
+                printf '%s' "$pass" | cryptsetup luksFormat "$dev" --key-file=- || die "LUKS format failed on $dev"
+                printf '%s' "$pass" | cryptsetup open "$dev" "$cname" --key-file=- || die "LUKS open failed on $dev"
                 if root_is_encrypted; then
                     # Keyfile goes to a temp stash - INSTALL_POINT is not the
                     # mounted root yet; generate_fstab moves it into the target.
@@ -184,7 +203,7 @@ format_all() {
                     keyfile="$KEYFILE_DIR/$cname.key"
                     dd if=/dev/urandom of="$keyfile" bs=512 count=8
                     chmod 600 "$keyfile"
-                    cryptsetup luksAddKey "$dev" "$keyfile" --key-file=- <<<"$pass" || die "luksAddKey failed on $dev"
+                    printf '%s' "$pass" | cryptsetup luksAddKey "$dev" "$keyfile" --key-file=- || die "luksAddKey failed on $dev"
                 fi
                 dev="/dev/mapper/$cname"
             fi
@@ -474,18 +493,32 @@ install_base_system() {
             base_packages="$base_packages sddm mate $adpackages"
             ;;
         "mini")
-            base_packages="cachyos-rate-mirrors base dhcpcd networkmanager sudo mkinitcpio $kernel_package"
+            base_packages="cachyos-rate-mirrors base dhcpcd networkmanager sudo mkinitcpio $kernel_package $adpackages"
             ;;
         "lxqt")
             base_packages="$base_packages sddm lxqt xorg $adpackages"
             ;;
         "pico")
-            base_packages="cachyos-rate-mirrors mkinitcpio $adpackages $kernel_package"
+            # base is not optional: pacstrap without it gives no /etc/skel,
+            # no filesystem/root dirs and a system that will not boot cleanly.
+            base_packages="cachyos-rate-mirrors base mkinitcpio $adpackages $kernel_package"
+            ;;
+        "none")
+            base_packages="$base_packages $adpackages"
             ;;
         *)
-            echo "No valid desktop environment selected. Only base system will be installed."
+            base_packages="$base_packages $adpackages"
+            echo "Unknown desktop environment '$desktop_environment' - base system only."
             ;;
     esac
+
+    # CPU microcode: the mkinitcpio 'microcode' hook only embeds an
+    # *ucode.img when the vendor package is actually installed.
+    if grep -qm1 'vendor_id.*GenuineIntel' /proc/cpuinfo 2>/dev/null; then
+        base_packages="$base_packages intel-ucode"
+    elif grep -qm1 'vendor_id.*AuthenticAMD' /proc/cpuinfo 2>/dev/null; then
+        base_packages="$base_packages amd-ucode"
+    fi
 
     # zram-generator is the piece that actually CREATES /dev/zram0 - without it
     # the conf file written by configure_zram is decoration.
@@ -501,9 +534,22 @@ install_base_system() {
 chroot_into_system() {
     # Generate fstab
     if [[ "$INSTALL_MODE" != "archive" ]]; then
-        generate_fstab
+        generate_fstab || return 1
     else
         print_step "Skipping fstab generation for archive mode..."
+    fi
+
+    # BBRv3 is a CachyOS kernel patch; stock/zen kernels ship plain BBR only.
+    # Detect from the target's module tree so the sysctl + modules-load entry
+    # match what is actually installed (a missing tcp_bbr3 would leave no
+    # congestion control loaded at all while tcp_bbr is blacklisted).
+    if compgen -G "$INSTALL_POINT/usr/lib/modules/*/kernel/net/ipv4/tcp_bbr3.ko*" >/dev/null; then
+        bbr_module="tcp_bbr3"
+        bbr_blacklist="blacklist tcp_bbr"
+    else
+        TCP_CONGESTION_CONTROL="bbr"
+        bbr_module="tcp_bbr"
+        bbr_blacklist=""
     fi
 
     # Chroot into the new system and execute commands
@@ -567,10 +613,10 @@ else
 fi
 # Root on mdadm array: assemble the array in the initramfs before root mount
 # (mdadm.conf is written before chroot, the mdadm_udev hook embeds it)
-if [[ "$root_partition" == /dev/md/* ]]; then
+if [[ "$root_partition" == /dev/md/* || "$root_partition" == md:* ]]; then
     sed -i 's/modconf block /modconf block mdadm_udev /' /etc/mkinitcpio.conf
 fi
-mkinitcpio -P
+mkinitcpio -P || { echo "FATAL: mkinitcpio -P failed - initramfs missing, system would not boot."; exit 1; }
 
 # Passwords are set AFTER this chroot session (outside, via arch-chroot chpasswd
 # on stdin) so they never pass through this heredoc as expanded shell text.
@@ -648,13 +694,13 @@ fs.file-max = 2097152
 fs.inotify.max_user_watches = 524288
 SYSCTL
 
-# BBRv3: tcp_bbr (v1) and tcp_bbr3 conflict, keep v3 only
-print_step "Setting up BBRv3..."
+# BBR: tcp_bbr (v1) and tcp_bbr3 conflict, load only the installed one
+print_step "Setting up $bbr_module (congestion control)..."
 mkdir -p /etc/modprobe.d /etc/modules-load.d
 rm -f /etc/modprobe.d/tcp_bic.conf
 # blacklist must end .conf to load
-echo "blacklist tcp_bbr" > /etc/modprobe.d/blacklist-tcp-bbr.conf
-echo "tcp_bbr3" > /etc/modules-load.d/bbr3.conf
+echo "$bbr_blacklist" > /etc/modprobe.d/blacklist-tcp-bbr.conf
+echo "$bbr_module" > /etc/modules-load.d/bbr.conf
 
 # Set up zsh for the user (p10k source line only when the theme was installed)
 print_step "Setting up user environment..."
@@ -721,19 +767,25 @@ echo "Fixing ownership of user home directory..."
 chown -R $username:$username /home/$username
 
 localectl set-keymap $KEYMAP
-journalctl --vacuum-size=100M
+journalctl --vacuum-size=100M 2>/dev/null || true
 touch /etc/pacman.d/cachyos-mirrorlist
 touch /etc/pacman.d/cachyos-v3-mirrorlist
 touch /etc/pacman.d/cachyos-v4-mirrorlist
-cachyos-rate-mirrors
+cachyos-rate-mirrors || echo "Warning: cachyos-rate-mirrors failed (no network?) - continuing."
 chmod 644 /etc/pacman.conf
 systemctl mask systemd-coredump.service
 systemctl mask systemd-coredump.socket
+exit 0
 EOF
+    local chroot_rc=$?
+    if [[ "$chroot_rc" -ne 0 ]]; then
+        echo "FATAL: chroot configuration failed (rc=$chroot_rc) - see log above."
+        return 1
+    fi
     # Set passwords via stdin piping (data, not heredoc shell text) so a
     # password containing quotes/backticks/$ cannot inject into a root shell.
-    printf '%s:%s\n' root "$root_password" | arch-chroot "$INSTALL_POINT" chpasswd
-    printf '%s:%s\n' "$username" "$user_password" | arch-chroot "$INSTALL_POINT" chpasswd
+    printf '%s:%s\n' root "$root_password" | arch-chroot "$INSTALL_POINT" chpasswd || die "Setting root password failed"
+    printf '%s:%s\n' "$username" "$user_password" | arch-chroot "$INSTALL_POINT" chpasswd || die "Setting $username password failed"
     # Set up resolv.conf symlink on target filesystem outside the chroot (avoids arch-chroot bind-mount collision)
     ln -sf /run/systemd/resolve/stub-resolv.conf "$INSTALL_POINT/etc/resolv.conf"
 }
@@ -794,20 +846,22 @@ EOF
 resolve_root_ids() {
     LUKS_UUID=""
     ROOT_PARAM=""
+    local rdev
+    rdev=$(real_dev "${root_device:-$root_partition}")
     if [ "$encryption" = "yes" ]; then
-        LUKS_UUID=$(blkid -s UUID -o value "$root_partition")
+        LUKS_UUID=$(blkid -s UUID -o value "$rdev")
         [ -n "$LUKS_UUID" ] || { echo "Error: could not determine UUID of LUKS container $root_partition"; return 1; }
-    elif [[ "$root_partition" == /dev/md/* ]]; then
+    elif [[ "$root_partition" == /dev/md/* || "$root_partition" == md:* ]]; then
         # md arrays have no PARTUUID - use the filesystem UUID
         local root_uuid
-        root_uuid=$(blkid -s UUID -o value "${root_device:-$root_partition}")
-        [ -n "$root_uuid" ] || { echo "Error: could not determine UUID of $root_device"; return 1; }
+        root_uuid=$(blkid -s UUID -o value "$rdev")
+        [ -n "$root_uuid" ] || { echo "Error: could not determine UUID of $rdev"; return 1; }
         ROOT_PARAM="root=UUID=$root_uuid"
     else
         # kept (not reformatted) roots have no mapper: fall back to raw partition
         local root_partuuid
-        root_partuuid=$(blkid -s PARTUUID -o value "${root_device:-$root_partition}")
-        [ -n "$root_partuuid" ] || { echo "Error: could not determine PARTUUID of $root_device"; return 1; }
+        root_partuuid=$(blkid -s PARTUUID -o value "$rdev")
+        [ -n "$root_partuuid" ] || { echo "Error: could not determine PARTUUID of $rdev"; return 1; }
         ROOT_PARAM="root=PARTUUID=$root_partuuid"
     fi
     return 0
@@ -818,9 +872,10 @@ grub_run() { # grub_run KIND TARGET - efi: x86_64-efi/i386-efi, bios: i386-pc
     resolve_root_ids || return 1
 
     if [[ "$kind" == "bios" ]]; then
-        if [[ "$root_partition" == /dev/md/* ]]; then
+        if [[ "$root_partition" == /dev/md/* || "$root_partition" == md:* ]]; then
             # BIOS boot on md: install to every member disk of the array
-            local mdname="${root_partition#/dev/md/}" set
+            local mdname="${root_partition#md:}" set
+            mdname="${mdname#/dev/md/}"
             for set in "${RAIDSETS[@]}"; do
                 if [[ "$(cut -d'|' -f1 <<<"$set")" == "$mdname" ]]; then
                     disk=$(cut -d'|' -f3 <<<"$set")
@@ -833,6 +888,10 @@ grub_run() { # grub_run KIND TARGET - efi: x86_64-efi/i386-efi, bios: i386-pc
         else
             # Resolve the parent disk properly (works for /dev/sda2 and /dev/nvme0n1p1)
             disk=$(lsblk -nro PKNAME "$root_partition" | head -n1)
+            if [ -z "$disk" ]; then
+                echo "Error: could not resolve parent disk of $root_partition (BIOS GRUB target)"
+                return 1
+            fi
             disk="/dev/$disk"
         fi
     fi
