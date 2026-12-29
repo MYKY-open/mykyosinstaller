@@ -629,7 +629,7 @@ if [ -x /usr/bin/zsh ]; then
 else
     USERSHELL=/bin/bash
 fi
-useradd -m -G wheel -s \$USERSHELL $username
+useradd -m -G wheel -s \$USERSHELL $username || { echo "FATAL: useradd $username failed"; exit 1; }
 
 # Configure sudo for the wheel group
 echo "Configuring sudo for the wheel group..."
@@ -788,6 +788,9 @@ EOF
     # password containing quotes/backticks/$ cannot inject into a root shell.
     printf '%s:%s\n' root "$root_password" | arch-chroot "$INSTALL_POINT" chpasswd || die "Setting root password failed"
     printf '%s:%s\n' "$username" "$user_password" | arch-chroot "$INSTALL_POINT" chpasswd || die "Setting $username password failed"
+    # Belt and braces: chpasswd's exit status is not a reliable user-exists
+    # check, so verify the account really ended up in the target passwd.
+    arch-chroot "$INSTALL_POINT" id -u "$username" >/dev/null 2>&1 || die "User $username was not created in $INSTALL_POINT/etc/passwd"
     # Set up resolv.conf symlink on target filesystem outside the chroot (avoids arch-chroot bind-mount collision)
     ln -sf /run/systemd/resolve/stub-resolv.conf "$INSTALL_POINT/etc/resolv.conf"
 }

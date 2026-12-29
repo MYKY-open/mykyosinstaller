@@ -419,6 +419,8 @@ CHROOT_CALLS=()
 chroot_into_system
 BODY="${CHROOT_CALLS[0]:-}"
 [[ "$BODY" == *'useradd -m -G wheel -s $USERSHELL testuser'* ]] && ok 'chroot: useradd keeps $USERSHELL for the inner shell' || bad 'chroot: $USERSHELL eaten by outer expansion'
+[[ "$BODY" == *'FATAL: useradd testuser failed'* ]] && ok 'chroot: useradd failure aborts the chroot (FATAL)' || bad 'chroot: useradd failure is silent'
+grep -q 'id -u "$username" >/dev/null 2>&1 || die "User $username was not created' "$ROOT_DIR/archinstallfunctions.sh" && ok 'chroot_into_system: verifies the user exists after chroot' || bad 'chroot_into_system: no user-exists check'
 [[ "$BODY" == *'=> $1'* ]] && ok 'chroot: inner print_step keeps $1' || bad 'chroot: inner print_step $1 eaten'
 
 echo
