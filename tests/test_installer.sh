@@ -53,6 +53,18 @@ mount() {
 mountpoint() { return 0; }
 swapon()     { SWAP_LOG+="$1"$'\n'; }
 
+FAKE_LSBLK_DISKS=""; FAKE_LSBLK_MOUNTS=""
+lsblk() {
+    case "$*" in
+        *"-o MOUNTPOINT"*) printf '%s\n' "${FAKE_LSBLK_MOUNTS:-}" ;;
+        *"NAME,SIZE,TYPE"*) printf '%s\n' "${FAKE_LSBLK_DISKS:-}" ;;
+        *) return 0 ;;
+    esac
+    return 0
+}
+CFDISK_LOG=""
+cfdisk() { CFDISK_LOG+="$*"$'\n'; }
+
 # format_all instrumentation: cryptsetup records args + the exact stdin bytes
 # it would have keyed with; everything else that touches disks is a no-op.
 # NOTE: files, not variables - cryptsetup runs in the left side of a pipeline
@@ -115,7 +127,7 @@ root_device=""; root_partition=""; encryption="no"; filesystem="ext4"
 CRYPTROOT_NAME="mykyos"; KEYFILE_DIR=""
 
 # ---------- load code under test ----------
-eval "$(extract "$ROOT_DIR/mykyosinstaller.sh" primary_of snap_raid_count plan_save plan_load validate_hostname validate_username validate_plan)"
+eval "$(extract "$ROOT_DIR/mykyosinstaller.sh" primary_of snap_raid_count plan_save plan_load validate_hostname validate_username validate_plan cfdisk_disks run_cfdisk)"
 eval "$(extract "$ROOT_DIR/archinstallfunctions.sh" real_dev crypt_name root_is_encrypted mount_opts_for mount_one mount_all generate_fstab format_all resolve_root_ids)"
 
 # =============================== tests ===============================
@@ -311,6 +323,45 @@ if grep -rn 'key-file=- <<<' "$ROOT_DIR"/archinstallfunctions.sh "$ROOT_DIR"/myk
 else
     ok "no herestring key-file=- left"
 fi
+
+# --- cfdisk support in the disk planner ---
+FAKE_LSBLK_DISKS="sda 465.8G disk
+sda1 465.8G part
+loop0 1.2G loop
+sr0 1024M rom
+zram0 4G disk
+nvme0n1 953.9G disk"
+assert_eq "/dev/sda 465.8G disk
+/dev/nvme0n1 953.9G disk" "$(cfdisk_disks)" "cfdisk_disks: only whole disks (no loop/sr/zram/part)"
+
+CFDISK_LOG=""; MSG_LOG=""; MENU_CANNED="/dev/sda"; ANSWER_CANNED=""; FAKE_LSBLK_MOUNTS=""
+run_cfdisk
+assert_eq "/dev/sda" "$(printf '%s' "$CFDISK_LOG")" "run_cfdisk: opens cfdisk on the chosen disk"
+
+CFDISK_LOG=""; ANSWER_CANNED="no"; FAKE_LSBLK_MOUNTS="/run/media/myky/twink"
+run_cfdisk
+assert_eq "" "$(printf '%s' "$CFDISK_LOG")" "run_cfdisk: mounted disk refused by default (live media protection)"
+CFDISK_LOG=""; ANSWER_CANNED="yes"
+run_cfdisk
+assert_eq "/dev/sda" "$(printf '%s' "$CFDISK_LOG")" "run_cfdisk: mounted disk allowed after explicit yes"
+FAKE_LSBLK_MOUNTS=""; ANSWER_CANNED=""
+
+FAKE_LSBLK_DISKS=""; CFDISK_LOG=""; MSG_LOG=""
+run_cfdisk
+assert_eq "" "$(printf '%s' "$CFDISK_LOG")" "run_cfdisk: no disks -> cfdisk not started"
+[[ "$MSG_LOG" == *"No whole disks"* ]] && ok "run_cfdisk: reports no disks" || bad "run_cfdisk: silent on no disks ($MSG_LOG)"
+FAKE_LSBLK_DISKS="sda 465.8G disk"
+
+# --- ui_menu: focus starts in the list (--default-item = first tag) ---
+# (real ui_menu extracted last: it replaces the ui_menu stub from here on)
+WFILE=/tmp/mky-test-whiptail.$$
+whiptail() { printf '%s\n' "$*" > "$WFILE"; printf 'alpha\n' >&2; return 0; }
+eval "$(extract "$ROOT_DIR/mykyosinstaller.sh" ui_menu)"
+MENU_RESULT=""
+ui_menu "MyTitle" "MyPrompt" "alpha" "first entry" "beta" "second entry"
+assert_eq "--title MyTitle --scrolltext --default-item alpha --menu MyPrompt 10 78 2 alpha first entry beta second entry" "$(cat "$WFILE")" "ui_menu: --default-item points at first tag (no Tab needed)"
+assert_eq "alpha" "$MENU_RESULT" "ui_menu: captures the chosen tag"
+rm -f "$WFILE"
 
 echo
 echo "PASS=$PASS FAIL=$FAIL"

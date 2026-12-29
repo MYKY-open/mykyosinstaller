@@ -42,7 +42,11 @@ ui_menu() { # ui_menu TITLE PROMPT tag desc [tag desc...]
     local count=$(( $# / 2 ))
     local h=$(( count + 8 )); (( h > 26 )) && h=26
     local lh=$(( count )); (( lh > 14 )) && lh=14
-    MENU_RESULT=$(whiptail --title "$title" --scrolltext --menu "$prompt" "$h" 78 "$lh" "${@}" 3>&1 1>&2 2>&3)
+    # newt puts the initial focus on the buttons (OK/Cancel) unless a default
+    # item is given - point it at the first entry so the cursor starts in the
+    # list and Tab is not needed before picking.
+    local first="${1:-}"
+    MENU_RESULT=$(whiptail --title "$title" --scrolltext --default-item "$first" --menu "$prompt" "$h" 78 "$lh" "${@}" 3>&1 1>&2 2>&3)
 }
 ui_input() { # ui_input TITLE PROMPT [DEFAULT]
     INPUT_RESULT=$(whiptail --title "$1" --inputbox "$2" 9 70 "${3:-}" 3>&1 1>&2 2>&3)
@@ -286,6 +290,38 @@ device_list() {
     lsblk -nrno NAME,SIZE,TYPE,FSTYPE 2>/dev/null | awk '$3 == "part" { print $1, $2, $4 }'
 }
 
+# Whole disks usable in cfdisk -> "tag desc" pairs for ui_menu.
+# Skips pseudo devices (loop/sr/zram/ram/md/dm).
+cfdisk_disks() {
+    lsblk -dnro NAME,SIZE,TYPE 2>/dev/null | awk '$3 == "disk" && $1 !~ /^(loop|sr|zram|ram|md|dm-)/ { print "/dev/" $1, $2 " disk" }'
+}
+
+# Partitioning inside the installer: pick a disk, hand the console over to
+# cfdisk, come back here. New partitions show up in "Add mountpoint
+# assignment" (the device list is re-read from lsblk every time).
+run_cfdisk() {
+    command -v cfdisk >/dev/null 2>&1 || { ui_msg "cfdisk" "cfdisk is not installed (util-linux)."; return; }
+    local -a ditems=()
+    local line dev
+    while IFS= read -r line; do
+        [[ -n "$line" ]] || continue
+        dev="${line%% *}"
+        ditems+=("$dev" "${line#* }")
+    done < <(cfdisk_disks)
+    if [[ ${#ditems[@]} -eq 0 ]]; then
+        ui_msg "cfdisk" "No whole disks found to partition."
+        return
+    fi
+    ui_menu "Partitioning" "Pick the disk to open in cfdisk:" "${ditems[@]}" || return
+    dev="$MENU_RESULT"
+    # A disk with mounted partitions is very likely the running live medium.
+    if lsblk -nr -o MOUNTPOINT "$dev" 2>/dev/null | grep -q '[^[:space:]]'; then
+        ui_yesno_safe "cfdisk" "WARNING: $dev has a mounted partition (the live media?).\nPartitioning it can destroy the running live system.\n\nOpen cfdisk on $dev anyway?" || return
+    fi
+    cfdisk "$dev" || true
+    ui_msg "Partitioning" "cfdisk finished on $dev.\n\nNew or changed partitions are listed under\n'Add mountpoint assignment'."
+}
+
 add_assignment() {
     local -a ditems=()
     local name size fstype dev
@@ -523,6 +559,7 @@ partition_editor() {
             fi
         done
         items+=("add" "Add mountpoint assignment")
+        items+=("cfdisk" "Partition disks (cfdisk)")
         items+=("raid" "Manage RAID arrays")
         items+=("lsblk" "Show disks and partitions")
         items+=("save" "Save plan to a file")
@@ -537,6 +574,9 @@ partition_editor() {
         case "$MENU_RESULT" in
             add)
                 add_assignment
+                ;;
+            cfdisk)
+                run_cfdisk
                 ;;
             raid)
                 raid_menu
