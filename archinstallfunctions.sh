@@ -662,6 +662,10 @@ cat > /etc/tmpfiles.d/pacman-cache-age.conf <<EOL
 # Managed by mykyosinstaller: prune the pacman package cache by age.
 e /var/cache/pacman/pkg - - - $PACMAN_CACHE_AGE
 EOL
+cat > /etc/tmpfiles.d/user-cache-age.conf <<EOL
+# Managed by mykyosinstaller: prune $username's ~/.cache by the same age limit.
+e /home/$username/.cache - - - $PACMAN_CACHE_AGE
+EOL
 
 # Performance tuning
 print_step "Applying performance tweaks..."
