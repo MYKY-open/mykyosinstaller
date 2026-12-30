@@ -423,6 +423,20 @@ BODY="${CHROOT_CALLS[0]:-}"
 grep -q 'id -u "$username" >/dev/null 2>&1 || die "User $username was not created' "$ROOT_DIR/archinstallfunctions.sh" && ok 'chroot_into_system: verifies the user exists after chroot' || bad 'chroot_into_system: no user-exists check'
 [[ "$BODY" == *'=> $1'* ]] && ok 'chroot: inner print_step keeps $1' || bad 'chroot: inner print_step $1 eaten'
 
+# --- udev rules: non-rotational family default = mq-deadline + 64KB; kingston only un-rotates ---
+RULES="$ROOT_DIR/cachyos-settings/usr/lib/udev/rules.d"
+IOS="$RULES/60-ioschedulers.rules"
+K55="$RULES/55-kingston-dt100.rules"
+[[ "$(grep -c 'ATTR{queue/scheduler}="mq-deadline", ATTR{queue/read_ahead_kb}="64"' "$IOS")" -ge 2 ]] \
+    && ok "ioschedulers: mq-deadline + 64KB readahead rules present (sd/vd/mmcblk and nvme)" \
+    || bad "ioschedulers: mq-deadline + 64KB rules missing"
+grep -q 'KERNEL=="dm-\*|md\*|loop\*"' "$IOS" && grep -q 'ATTR{queue/read_ahead_kb}="64"' "$IOS" \
+    && ok "ioschedulers: dm/md/loop get readahead 64" || bad "ioschedulers: dm/md/loop readahead missing"
+! grep -q 'scheduler}="none"' "$IOS" && ok "ioschedulers: no scheduler=none left (nvme -> mq-deadline)" || bad "ioschedulers: scheduler=none still present"
+[[ -f "$K55" && ! -e "$RULES/99-kingston-dt100.rules" ]] && ok "kingston rule renamed 55- (runs before 60-ioschedulers)" || bad "kingston rule file wrong"
+grep -q 'ATTR{queue/rotational}="0"' "$K55" && ok "kingston rule: marks device non-rotational" || bad "kingston rule: rotational fix missing"
+! grep -v '^[[:space:]]*#' "$K55" | grep -qE 'scheduler|read_ahead|max_sectors|nr_requests' && ok "kingston rule: nothing but rotational (generic rules do the rest)" || bad "kingston rule: still sets other attrs"
+
 echo
 echo "PASS=$PASS FAIL=$FAIL"
 [[ $FAIL -eq 0 ]]
