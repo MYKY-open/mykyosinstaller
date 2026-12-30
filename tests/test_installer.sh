@@ -125,6 +125,7 @@ F2FS_FORMAT_FEATURES="extra_attr"
 EXT4_MOUNT_OPTIONS="noatime,commit=60,barrier=0"
 TIMEZONE="Europe/Prague"; LOCALE="en_US.UTF-8"; KEYMAP="cz-qwertz"
 SWAPPINESS="100"; KERNEL_PARAMS=""; TCP_CONGESTION_CONTROL=bbr3
+PACMAN_CACHE_AGE="7d"
 INSTALL_POINT=""
 MOUNTS=(); RAIDSETS=(); RAID_COUNT=0
 root_device=""; root_partition=""; encryption="no"; filesystem="ext4"
@@ -422,6 +423,7 @@ BODY="${CHROOT_CALLS[0]:-}"
 [[ "$BODY" == *'FATAL: useradd testuser failed'* ]] && ok 'chroot: useradd failure aborts the chroot (FATAL)' || bad 'chroot: useradd failure is silent'
 grep -q 'id -u "$username" >/dev/null 2>&1 || die "User $username was not created' "$ROOT_DIR/archinstallfunctions.sh" && ok 'chroot_into_system: verifies the user exists after chroot' || bad 'chroot_into_system: no user-exists check'
 [[ "$BODY" == *'=> $1'* ]] && ok 'chroot: inner print_step keeps $1' || bad 'chroot: inner print_step $1 eaten'
+[[ "$BODY" == *'e /var/cache/pacman/pkg - - - 7d'* ]] && ok 'chroot: tmpfiles age rule written for pacman cache (7d)' || bad 'chroot: pacman cache age rule missing'
 
 # --- udev rules: non-rotational family default = mq-deadline + 64KB; kingston only un-rotates ---
 RULES="$ROOT_DIR/cachyos-settings/usr/lib/udev/rules.d"

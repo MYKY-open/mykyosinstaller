@@ -654,6 +654,15 @@ systemctl disable dhcpcd 2>/dev/null || true
 systemctl disable systemd-networkd 2>/dev/null || true
 systemctl disable iwd 2>/dev/null || true
 
+# Pacman cache: delete cached packages older than $PACMAN_CACHE_AGE by mtime.
+# tmpfiles.d type 'e' cleans the directory on systemd-tmpfiles-clean.timer,
+# which is a static unit active by default (daily) - nothing to enable.
+mkdir -p /etc/tmpfiles.d
+cat > /etc/tmpfiles.d/pacman-cache-age.conf <<EOL
+# Managed by mykyosinstaller: prune the pacman package cache by age.
+e /var/cache/pacman/pkg - - - $PACMAN_CACHE_AGE
+EOL
+
 # Performance tuning
 print_step "Applying performance tweaks..."
 cat << SYSCTL > /etc/sysctl.d/99-performance.conf

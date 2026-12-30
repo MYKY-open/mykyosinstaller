@@ -12,6 +12,7 @@ TIMEZONE="Europe/Prague"
 LOCALE="en_US.UTF-8"
 KEYMAP="cz-qwertz"
 SWAPPINESS="100"
+PACMAN_CACHE_AGE="7d"   # tmpfiles age: cached packages older than this are deleted daily
 KERNEL_PARAMS="zswap.max_pool_percent=50 zswap.shrinker_enabled=0 processor.ignore_ppc=1 no_timer_check nowatchdog mem_sleep_default=deep transparent_hugepage=madvise tsc=reliable clocksource=tsc audit=0 mce=off preempt=lazy rcutree.enable_rcu_lazy=1 mitigations=off random.trust_cpu=on iommu=pt"
 INSTALL_POINT="/archinstaller"
 BTRFS_MOUNT_OPTIONS="autodefrag,noatime,compress=zstd:3,space_cache=v2,ssd,discard=async"
