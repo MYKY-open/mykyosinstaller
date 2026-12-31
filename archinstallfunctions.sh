@@ -662,7 +662,9 @@ systemctl disable iwd 2>/dev/null || true
 mkdir -p /etc/tmpfiles.d /etc/mykyos
 cat > /etc/tmpfiles.d/mykyos-cleanup.conf <<EOL
 # Managed by mykyos cleanup (mykyosinstaller): age-based cache pruning.
-e /var/cache/pacman/pkg - - - $CACHE_AGE
+# Whole /var/cache (pacman pkg cache + ldconfig/fontconfig/man caches - all
+# regenerable), not just /var/cache/pacman/pkg.
+e /var/cache - - - $CACHE_AGE
 e /home/$username/.cache - - - $CACHE_AGE
 EOL
 cat > /etc/mykyos/cleanup.conf <<EOL

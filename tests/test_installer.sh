@@ -423,7 +423,7 @@ BODY="${CHROOT_CALLS[0]:-}"
 [[ "$BODY" == *'FATAL: useradd testuser failed'* ]] && ok 'chroot: useradd failure aborts the chroot (FATAL)' || bad 'chroot: useradd failure is silent'
 grep -q 'id -u "$username" >/dev/null 2>&1 || die "User $username was not created' "$ROOT_DIR/archinstallfunctions.sh" && ok 'chroot_into_system: verifies the user exists after chroot' || bad 'chroot_into_system: no user-exists check'
 [[ "$BODY" == *'=> $1'* ]] && ok 'chroot: inner print_step keeps $1' || bad 'chroot: inner print_step $1 eaten'
-[[ "$BODY" == *'e /var/cache/pacman/pkg - - - 7d'* ]] && ok 'chroot: tmpfiles age rule written for pacman cache (7d)' || bad 'chroot: pacman cache age rule missing'
+[[ "$BODY" == *'e /var/cache - - - 7d'* ]] && ok 'chroot: tmpfiles age rule written for /var/cache (7d)' || bad 'chroot: /var/cache age rule missing'
 [[ "$BODY" == *'e /home/testuser/.cache - - - 7d'* ]] && ok 'chroot: tmpfiles age rule written for ~/.cache (7d)' || bad 'chroot: ~/.cache age rule missing'
 [[ "$BODY" == *'/etc/tmpfiles.d/mykyos-cleanup.conf'* ]] && ok 'chroot: single managed tmpfiles file (mykyos-cleanup.conf)' || bad 'chroot: mykyos-cleanup.conf missing'
 [[ "$BODY" == *'AGE=7d'* ]] && ok 'chroot: cleanup settings AGE=7d written' || bad 'chroot: /etc/mykyos/cleanup.conf AGE missing'
