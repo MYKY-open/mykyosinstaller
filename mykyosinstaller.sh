@@ -725,6 +725,64 @@ ui_input "Packages" "Additional packages (space separated, empty is fine):" \
     || die "Installation cancelled."
 adpackages="$INPUT_RESULT"
 
+# Searchable pickers for long value lists (locales, keymaps): fzf when
+# available (type to filter), else whiptail two-step: filter prompt -> menu.
+# MYKYOS_NO_FZF=1 forces the whiptail path. Choices come from stdin.
+search_pick() { # search_pick TITLE PROMPT [CURRENT]
+    local title="$1" prompt="$2" current="${3:-}"
+    local -a all=()
+    local line choice
+    while IFS= read -r line; do [[ -n "$line" ]] && all+=("$line"); done
+    (( ${#all[@]} )) || return 1
+
+    if [[ -z "${MYKYOS_NO_FZF:-}" ]] && command -v fzf >/dev/null 2>&1; then
+        local -a fzf_args=(--reverse --height=~60% --info=inline --prompt="$prompt> ")
+        [[ -n "$current" ]] && fzf_args+=(--query="$current")
+        choice=$(printf '%s\n' "${all[@]}" | fzf "${fzf_args[@]}") || return 1
+        [[ -n "$choice" ]] || return 1
+        printf '%s\n' "$choice"
+        return 0
+    fi
+
+    while true; do
+        ui_input "$title" "$prompt\nFilter (part of the name, e.g. cs or en_US)${current:+ - current: $current}:" "" || return 1
+        local filter="${INPUT_RESULT:-}" m
+        local -a items=()
+        for m in "${all[@]}"; do
+            if [[ -z "$filter" || "${m,,}" == *"${filter,,}"* ]]; then
+                items+=("$m" "$m")
+            fi
+        done
+        if (( ${#items[@]} == 0 )); then
+            ui_msg "$title" "No match for '$filter'."
+            continue
+        fi
+        if (( ${#items[@]} == 2 )); then   # one tag+desc pair
+            printf '%s\n' "${items[0]}"
+            return 0
+        fi
+        if ! ui_menu "$title" "$prompt:" "${items[@]}"; then
+            continue    # ESC in the list: back to the filter prompt
+        fi
+        printf '%s\n' "$MENU_RESULT"
+        return 0
+    done
+}
+
+# Locales the system can generate: UTF-8 variants from glibc's SUPPORTED
+# (localectl list-locales only shows what has already been generated).
+LOCALE_SUPPORTED="${MYKYOS_LOCALE_SUPPORTED:-/usr/share/i18n/SUPPORTED}"
+locale_candidates() {
+    if [[ -r "$LOCALE_SUPPORTED" ]]; then
+        awk '$2 == "UTF-8" { print $1 }' "$LOCALE_SUPPORTED" | sort -u
+    else
+        localectl list-locales 2>/dev/null || true
+    fi
+}
+keymap_candidates() {
+    localectl list-keymaps 2>/dev/null | sort || true
+}
+
 # Timezone / locale / keymap (validated against what the live environment has)
 while true; do
     ui_input "Timezone" "Timezone:" "$TIMEZONE" || die "Installation cancelled."
@@ -733,17 +791,23 @@ while true; do
     ui_msg "Timezone" "Unknown timezone '$TIMEZONE'.\nUse a Region/City form, e.g. Europe/Prague, America/New_York."
 done
 while true; do
-    ui_input "Locale" "System locale:" "$LOCALE" || die "Installation cancelled."
-    LOCALE="${INPUT_RESULT:-$LOCALE}"
-    local_loc="${LOCALE//./\\.}"
-    grep -Eq "^[#[:space:]]*${local_loc}" /etc/locale.gen && break
-    ui_msg "Locale" "Locale '$LOCALE' is not offered by /etc/locale.gen.\nUse e.g. en_US.UTF-8 or cs_CZ.UTF-8."
+    new_locale=$(locale_candidates | search_pick "Locale" "System locale (e.g. en_US.UTF-8, cs_CZ.UTF-8)" "$LOCALE") || die "Installation cancelled."
+    [[ -n "$new_locale" ]] || continue
+    local_loc="${new_locale//./\\.}"
+    if grep -Eq "^[#[:space:]]*${local_loc}" /etc/locale.gen; then
+        LOCALE="$new_locale"
+        break
+    fi
+    ui_msg "Locale" "Locale '$new_locale' is not offered by /etc/locale.gen - pick another one."
 done
 while true; do
-    ui_input "Keymap" "Console keymap:" "$KEYMAP" || die "Installation cancelled."
-    KEYMAP="${INPUT_RESULT:-$KEYMAP}"
-    localectl list-keymaps 2>/dev/null | grep -qx "$KEYMAP" && break
-    ui_msg "Keymap" "Keymap '$KEYMAP' not found among available keymaps."
+    new_keymap=$(keymap_candidates | search_pick "Keymap" "Console keymap (e.g. us, cz-qwertz)" "$KEYMAP") || die "Installation cancelled."
+    [[ -n "$new_keymap" ]] || continue
+    if localectl list-keymaps 2>/dev/null | grep -qx "$new_keymap"; then
+        KEYMAP="$new_keymap"
+        break
+    fi
+    ui_msg "Keymap" "Keymap '$new_keymap' not found among available keymaps."
 done
 
 ui_input "Hostname" "Desired hostname:" "mykyos" || die "Installation cancelled."

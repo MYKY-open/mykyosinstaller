@@ -357,6 +357,39 @@ assert_eq "" "$(printf '%s' "$CFDISK_LOG")" "run_cfdisk: no disks -> cfdisk not 
 [[ "$MSG_LOG" == *"No whole disks"* ]] && ok "run_cfdisk: reports no disks" || bad "run_cfdisk: silent on no disks ($MSG_LOG)"
 FAKE_LSBLK_DISKS="sda 465.8G disk"
 
+# --- searchable pickers: locale/keymap candidates + search_pick (whiptail path) ---
+SFILE=/tmp/mky-test-supported.$$
+printf 'cs_CZ.UTF-8 UTF-8\ncs_CZ ISO-8859-2\nde_DE.UTF-8 UTF-8\nde_DE ISO-8859-1\nen_US.UTF-8 UTF-8\n' > "$SFILE"
+LOCALE_SUPPORTED="$SFILE"
+export MYKYOS_NO_FZF=1
+eval "$(extract "$ROOT_DIR/mykyosinstaller.sh" search_pick locale_candidates keymap_candidates)"
+assert_eq "cs_CZ.UTF-8
+de_DE.UTF-8
+en_US.UTF-8" "$(locale_candidates)" "locale_candidates: only UTF-8 entries, sorted"
+rm -f "$SFILE"
+
+# single match after filter -> returned straight away, menu not used
+OUT=$(printf 'cs_CZ.UTF-8\nen_US.UTF-8\n' | INPUT_CANNED="cs" MENU_CANNED="SHOULD_NOT_BE_USED" search_pick "Locale" "System locale" "")
+assert_eq "cs_CZ.UTF-8" "$OUT" "search_pick: unique filter match returned without menu"
+# several matches -> ui_menu picks among them
+OUT=$(printf 'en_GB.UTF-8\nen_US.UTF-8\n' | INPUT_CANNED="en" MENU_CANNED="en_GB.UTF-8" search_pick "Locale" "System locale" "")
+assert_eq "en_GB.UTF-8" "$OUT" "search_pick: filtered list goes to the menu"
+# empty filter lists everything
+OUT=$(printf 'de_DE.UTF-8\nen_US.UTF-8\n' | INPUT_CANNED="" MENU_CANNED="en_US.UTF-8" search_pick "Locale" "System locale" "")
+assert_eq "en_US.UTF-8" "$OUT" "search_pick: empty filter lists all candidates"
+# no candidates -> failure
+OUT=$(printf '' | search_pick "Locale" "System locale" "" 2>/dev/null; echo "rc=$?")
+assert_eq "rc=1" "$OUT" "search_pick: no candidates fails"
+# cancel at the filter prompt -> failure
+OUT=$( ( ui_input() { return 1; }; printf 'a\nb\n' | search_pick "T" "P" ""; echo "rc=$?" ) )
+assert_eq "rc=1" "$OUT" "search_pick: cancel at filter prompt fails"
+# keymap candidates sorted from localectl
+OUT=$( ( localectl() { printf 'us\ncz-qwerty\ncz-qwertz\n'; }; keymap_candidates ) )
+assert_eq "cz-qwerty
+cz-qwertz
+us" "$OUT" "keymap_candidates: sorted localectl keymaps"
+unset MYKYOS_NO_FZF
+
 # --- ui_menu: focus starts in the list (--default-item = first tag) ---
 # (real ui_menu extracted last: it replaces the ui_menu stub from here on)
 WFILE=/tmp/mky-test-whiptail.$$
