@@ -654,17 +654,20 @@ systemctl disable dhcpcd 2>/dev/null || true
 systemctl disable systemd-networkd 2>/dev/null || true
 systemctl disable iwd 2>/dev/null || true
 
-# Pacman cache: delete cached packages older than $PACMAN_CACHE_AGE by mtime.
+# Cache age cleanup (pacman package cache + user's ~/.cache). One managed
+# tmpfiles file + the default age, both editable at runtime with:
+#   mykyos cleanup status | set-age | add | run | disable
 # tmpfiles.d type 'e' cleans the directory on systemd-tmpfiles-clean.timer,
 # which is a static unit active by default (daily) - nothing to enable.
-mkdir -p /etc/tmpfiles.d
-cat > /etc/tmpfiles.d/pacman-cache-age.conf <<EOL
-# Managed by mykyosinstaller: prune the pacman package cache by age.
-e /var/cache/pacman/pkg - - - $PACMAN_CACHE_AGE
+mkdir -p /etc/tmpfiles.d /etc/mykyos
+cat > /etc/tmpfiles.d/mykyos-cleanup.conf <<EOL
+# Managed by mykyos cleanup (mykyosinstaller): age-based cache pruning.
+e /var/cache/pacman/pkg - - - $CACHE_AGE
+e /home/$username/.cache - - - $CACHE_AGE
 EOL
-cat > /etc/tmpfiles.d/user-cache-age.conf <<EOL
-# Managed by mykyosinstaller: prune $username's ~/.cache by the same age limit.
-e /home/$username/.cache - - - $PACMAN_CACHE_AGE
+cat > /etc/mykyos/cleanup.conf <<EOL
+# mykyos cleanup settings
+AGE=$CACHE_AGE
 EOL
 
 # Performance tuning

@@ -125,7 +125,7 @@ F2FS_FORMAT_FEATURES="extra_attr"
 EXT4_MOUNT_OPTIONS="noatime,commit=60,barrier=0"
 TIMEZONE="Europe/Prague"; LOCALE="en_US.UTF-8"; KEYMAP="cz-qwertz"
 SWAPPINESS="100"; KERNEL_PARAMS=""; TCP_CONGESTION_CONTROL=bbr3
-PACMAN_CACHE_AGE="7d"
+CACHE_AGE="7d"
 INSTALL_POINT=""
 MOUNTS=(); RAIDSETS=(); RAID_COUNT=0
 root_device=""; root_partition=""; encryption="no"; filesystem="ext4"
@@ -425,6 +425,8 @@ grep -q 'id -u "$username" >/dev/null 2>&1 || die "User $username was not create
 [[ "$BODY" == *'=> $1'* ]] && ok 'chroot: inner print_step keeps $1' || bad 'chroot: inner print_step $1 eaten'
 [[ "$BODY" == *'e /var/cache/pacman/pkg - - - 7d'* ]] && ok 'chroot: tmpfiles age rule written for pacman cache (7d)' || bad 'chroot: pacman cache age rule missing'
 [[ "$BODY" == *'e /home/testuser/.cache - - - 7d'* ]] && ok 'chroot: tmpfiles age rule written for ~/.cache (7d)' || bad 'chroot: ~/.cache age rule missing'
+[[ "$BODY" == *'/etc/tmpfiles.d/mykyos-cleanup.conf'* ]] && ok 'chroot: single managed tmpfiles file (mykyos-cleanup.conf)' || bad 'chroot: mykyos-cleanup.conf missing'
+[[ "$BODY" == *'AGE=7d'* ]] && ok 'chroot: cleanup settings AGE=7d written' || bad 'chroot: /etc/mykyos/cleanup.conf AGE missing'
 
 # --- udev rules: non-rotational family default = mq-deadline + 64KB; kingston only un-rotates ---
 RULES="$ROOT_DIR/cachyos-settings/usr/lib/udev/rules.d"
