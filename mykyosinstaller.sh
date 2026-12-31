@@ -271,6 +271,15 @@ plan_load() {
     fi
 }
 
+# Is a swap partition part of the disk plan? Drives the automatic swap strategy.
+has_swap_partition() {
+    local spec
+    for spec in "${MOUNTS[@]}"; do
+        [[ "$(cut -d'|' -f2 <<<"$spec")" == "swap" ]] && return 0
+    done
+    return 1
+}
+
 validate_hostname() { [[ "$1" =~ ^[a-zA-Z0-9][a-zA-Z0-9-]{0,61}$ ]]; }
 validate_username() { [[ "$1" != "root" ]] && [[ "$1" =~ ^[a-z_][a-z0-9_-]{0,30}$ ]]; }
 
@@ -884,12 +893,6 @@ case "$MENU_RESULT" in
   *) kernel_package="linux" ;;
 esac
 
-ui_menu "Zram" "Enable zram swap? (compressed RAM-backed swap, good for low-RAM systems)" \
-    "no" "No" \
-    "yes" "Yes" \
-    || die "Installation cancelled."
-enable_zram="$MENU_RESULT"
-
 if [[ "$INSTALL_MODE" == "partitions" ]]; then
     ui_menu "Bootloader" "Choose a bootloader:" \
         "systemd-boot" "systemd-boot (simple, fast)" \
@@ -922,6 +925,24 @@ if [[ "$INSTALL_MODE" == "partitions" ]]; then
 fi
 
 # ============================================================================
+# Swap strategy (no separate question):
+#   swap partition in the plan -> zswap (compressed RAM cache in front of the
+#                                disk swap; explicit zswap.enabled=1 on the
+#                                kernel cmdline, no zram-generator)
+#   no swap at all             -> zram (zram-generator + the cachy
+#                                30-zram.rules that set swappiness 150 and
+#                                disable zswap when zram0 comes up)
+# ============================================================================
+if [[ "$INSTALL_MODE" == "partitions" ]] && has_swap_partition; then
+    enable_zram="no"
+    swap_mode="zswap (swap partition in plan)"
+    KERNEL_PARAMS="$KERNEL_PARAMS zswap.enabled=1"
+else
+    enable_zram="yes"
+    swap_mode="zram (no swap partition in plan)"
+fi
+
+# ============================================================================
 # Summary + confirmation
 # ============================================================================
 if [[ "$INSTALL_MODE" == "partitions" ]]; then
@@ -942,7 +963,7 @@ Hostname: $HOSTNAME
 Username: $username
 Kernel: $kernel_package
 Pacman Config: ${pacman_config:-(default)}
-Zram: $enable_zram"
+Swap: $swap_mode"
 
 ui_msg "Summary" "$SUMMARY"
 

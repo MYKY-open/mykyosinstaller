@@ -132,7 +132,7 @@ root_device=""; root_partition=""; encryption="no"; filesystem="ext4"
 CRYPTROOT_NAME="mykyos"; KEYFILE_DIR=""
 
 # ---------- load code under test ----------
-eval "$(extract "$ROOT_DIR/mykyosinstaller.sh" primary_of snap_raid_count plan_save plan_load validate_hostname validate_username validate_plan cfdisk_disks run_cfdisk)"
+eval "$(extract "$ROOT_DIR/mykyosinstaller.sh" primary_of snap_raid_count plan_save plan_load validate_hostname validate_username validate_plan cfdisk_disks run_cfdisk has_swap_partition)"
 eval "$(extract "$ROOT_DIR/archinstallfunctions.sh" real_dev crypt_name root_is_encrypted mount_opts_for mount_one mount_all generate_fstab format_all resolve_root_ids)"
 
 # =============================== tests ===============================
@@ -328,6 +328,16 @@ if grep -rn 'key-file=- <<<' "$ROOT_DIR"/archinstallfunctions.sh "$ROOT_DIR"/myk
 else
     ok "no herestring key-file=- left"
 fi
+
+# --- swap strategy: zram when no swap partition, zswap when swap present ---
+MOUNTS=("/dev/sda2|/|ext4|yes|no" "/dev/sdb1|/home|btrfs|yes|no")
+has_swap_partition && bad "has_swap_partition: no swap in plan -> should be false" || ok "has_swap_partition: no swap in plan -> false"
+MOUNTS=("/dev/sda2|/|ext4|yes|no" "/dev/sda3|swap|swap|yes|no")
+has_swap_partition && ok "has_swap_partition: swap in plan -> true" || bad "has_swap_partition: swap in plan missed"
+MOUNTS=()
+! grep -q 'Enable zram swap' "$ROOT_DIR/mykyosinstaller.sh" && ok "installer: no manual zram question anymore" || bad "installer: zram question still there"
+grep -q 'zswap.enabled=1' "$ROOT_DIR/mykyosinstaller.sh" && ok "installer: zswap.enabled=1 added for swap-partition installs" || bad "installer: zswap.enabled=1 missing"
+grep -q 'swap_mode=' "$ROOT_DIR/mykyosinstaller.sh" && ok "installer: swap strategy set automatically" || bad "installer: swap strategy code missing"
 
 # --- cfdisk support in the disk planner ---
 FAKE_LSBLK_DISKS="sda 465.8G disk
